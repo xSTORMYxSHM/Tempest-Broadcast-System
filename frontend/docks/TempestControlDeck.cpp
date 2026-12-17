@@ -19,6 +19,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QFontComboBox>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHeaderView>
@@ -157,15 +158,22 @@ TempestControlDeck::TempestControlDeck(QWidget *parent) : OBSDock(parent)
 	setWindowTitle(QStringLiteral("Stream Overlay"));
 	setMinimumWidth(340);
 
+	visualProfiles = TempestVisualProfiles::BuiltIns();
 	BuildInterface();
 	EnableContentScaling(objectName());
 	EnsureOverlayDirectory();
+	RefreshVisualProfiles();
 	LoadState();
 	rotationLibraryWatcher = new QFileSystemWatcher(this);
 	WatchContentProfileFiles();
 	connect(rotationLibraryWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &path) {
 		QTimer::singleShot(150, this, [this, path]() {
-			if (path == ProfileFilePath(activeProfileId)) {
+			if (QFileInfo(path).absolutePath() == TempestVisualProfiles::Directory(overlayDirectory)) {
+				const QString selected = CurrentVisualTheme();
+				RefreshVisualProfiles(selected);
+				RenderOverlay();
+				WatchContentProfileFiles();
+			} else if (path == ProfileFilePath(activeProfileId)) {
 				if (LoadContentProfile(activeProfileId))
 					RenderOverlay();
 				else {
@@ -182,6 +190,16 @@ TempestControlDeck::TempestControlDeck(QWidget *parent) : OBSDock(parent)
 			}
 		});
 	});
+	connect(rotationLibraryWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &path) {
+		if (path != TempestVisualProfiles::Directory(overlayDirectory))
+			return;
+		QTimer::singleShot(150, this, [this]() {
+			const QString selected = CurrentVisualTheme();
+			RefreshVisualProfiles(selected);
+			RenderOverlay();
+			WatchContentProfileFiles();
+		});
+	});
 
 	renderDebounce = new QTimer(this);
 	renderDebounce->setSingleShot(true);
@@ -194,8 +212,17 @@ TempestControlDeck::TempestControlDeck(QWidget *parent) : OBSDock(parent)
 	clockTimer->start();
 
 	connect(overlayMode, &QComboBox::currentIndexChanged, this, &TempestControlDeck::ChangeOverlayMode);
+	connect(overlayTheme, &QComboBox::currentIndexChanged, this, [this]() {
+		if (!loadingProfile) {
+			SaveState();
+			QueueOverlayRender();
+			UpdateOverlayPath();
+		}
+	});
 	connect(streamTitle, &QLineEdit::textChanged, this, &TempestControlDeck::QueueOverlayRender);
 	connect(statusLine, &QLineEdit::textChanged, this, &TempestControlDeck::QueueOverlayRender);
+	connect(overlayFont, &QFontComboBox::currentFontChanged, this, [this]() { QueueOverlayRender(); });
+	connect(textColorButton, &QPushButton::clicked, this, &TempestControlDeck::ChooseTextColor);
 	connect(rotationSeconds, &QSpinBox::valueChanged, this, &TempestControlDeck::QueueOverlayRender);
 	connect(messageOrder, &QComboBox::currentIndexChanged, this, &TempestControlDeck::QueueOverlayRender);
 	connect(messagePlaylist, &QComboBox::currentIndexChanged, this, &TempestControlDeck::QueueOverlayRender);
@@ -203,6 +230,10 @@ TempestControlDeck::TempestControlDeck(QWidget *parent) : OBSDock(parent)
 	connect(startCountdownButton, &QPushButton::clicked, this, &TempestControlDeck::StartCountdown);
 	connect(resetCountdownButton, &QPushButton::clicked, this, &TempestControlDeck::ResetCountdown);
 	connect(createSourceButton, &QPushButton::clicked, this, &TempestControlDeck::CreateOrUpdateSource);
+	connect(createStartingScreenButton, &QPushButton::clicked, this,
+		&TempestControlDeck::CreateOrUpdateStartingScreen);
+	connect(createCountdownTimerButton, &QPushButton::clicked, this,
+		&TempestControlDeck::CreateOrUpdateCountdownTimer);
 	connect(composeMessageButton, &QPushButton::clicked, this, &TempestControlDeck::ComposeRotationMessage);
 	connect(rotationLibraryButton, &QPushButton::clicked, this, &TempestControlDeck::OpenRotationLibrary);
 	connect(messageVariablesButton, &QPushButton::clicked, this, &TempestControlDeck::OpenMessageVariables);
@@ -210,6 +241,8 @@ TempestControlDeck::TempestControlDeck(QWidget *parent) : OBSDock(parent)
 	connect(newProfileButton, &QPushButton::clicked, this, &TempestControlDeck::NewContentProfile);
 	connect(duplicateProfileButton, &QPushButton::clicked, this, &TempestControlDeck::DuplicateContentProfile);
 	connect(openProfileFolderButton, &QPushButton::clicked, this, &TempestControlDeck::OpenContentProfileFolder);
+	connect(openVisualProfileFolderButton, &QPushButton::clicked, this,
+		&TempestControlDeck::OpenVisualProfileFolder);
 	RenderOverlay();
 	UpdateCountdownPreview();
 }
@@ -288,6 +321,22 @@ void TempestControlDeck::BuildInterface()
 		overlayMode->addItem(QString::fromUtf8(mode.label), QString::fromUtf8(mode.id));
 	form->addRow(QStringLiteral("Overlay mode"), overlayMode);
 
+	overlayTheme = new QComboBox(body);
+	overlayTheme->setToolTip(QStringLiteral(
+		"Changes the complete generated overlay family, including portrait, Asset Library, and chat elements."));
+	for (const TempestVisualProfiles::Profile &profile : visualProfiles)
+		overlayTheme->addItem(QStringLiteral("%1  ·  %2").arg(profile.category, profile.name), profile.id);
+	openVisualProfileFolderButton = new QPushButton(QStringLiteral("Profiles"), body);
+	openVisualProfileFolderButton->setToolTip(
+		QStringLiteral("Open the JSON visual-profile folder. Add a JSON file to create another profile."));
+	auto *visualProfileRow = new QWidget(body);
+	auto *visualProfileLayout = new QHBoxLayout(visualProfileRow);
+	visualProfileLayout->setContentsMargins(0, 0, 0, 0);
+	visualProfileLayout->setSpacing(6);
+	visualProfileLayout->addWidget(overlayTheme, 1);
+	visualProfileLayout->addWidget(openVisualProfileFolderButton);
+	form->addRow(QStringLiteral("Visual profile"), visualProfileRow);
+
 	streamTitle = new QLineEdit(body);
 	streamTitle->setPlaceholderText(QStringLiteral("Welcome to the stream"));
 	form->addRow(QStringLiteral("Heading"), streamTitle);
@@ -295,6 +344,16 @@ void TempestControlDeck::BuildInterface()
 	statusLine = new QLineEdit(body);
 	statusLine->setPlaceholderText(QStringLiteral("Stream status // standby"));
 	form->addRow(QStringLiteral("Status"), statusLine);
+
+	overlayFont = new QFontComboBox(body);
+	overlayFont->setCurrentFont(QFont(QStringLiteral("Segoe UI")));
+	overlayFont->setToolTip(QStringLiteral("Font used by generated overlay text."));
+	form->addRow(QStringLiteral("Text font"), overlayFont);
+
+	textColorButton = new QPushButton(body);
+	textColorButton->setToolTip(QStringLiteral("Choose the main text color used by generated overlays."));
+	UpdateTextColorButton();
+	form->addRow(QStringLiteral("Text color"), textColorButton);
 
 	QWidget *messageAssets = new QWidget(body);
 	QVBoxLayout *messageAssetLayout = new QVBoxLayout(messageAssets);
@@ -355,6 +414,25 @@ void TempestControlDeck::BuildInterface()
 	createSourceButton->setProperty("class", "primary");
 	layout->addWidget(createSourceButton);
 
+	auto *quickAddLabel = new QLabel(QStringLiteral("QUICK ADD // SEPARATE ELEMENTS"), body);
+	quickAddLabel->setObjectName(QStringLiteral("controlSubtitle"));
+	layout->addWidget(quickAddLabel);
+	quickAddStyle = new QComboBox(body);
+	quickAddStyle->addItem(QStringLiteral("Audio Reactive"), true);
+	quickAddStyle->addItem(QStringLiteral("Static / No Audio"), false);
+	quickAddStyle->setToolTip(QStringLiteral("Chooses whether the separate source responds to Audio Reactor."));
+	layout->addWidget(quickAddStyle);
+	auto *quickAddRow = new QHBoxLayout();
+	createStartingScreenButton = new QPushButton(QStringLiteral("Add Starting Screen"), body);
+	createStartingScreenButton->setToolTip(
+		QStringLiteral("Adds the Starting Soon design without its countdown, so the timer can be layered separately."));
+	createCountdownTimerButton = new QPushButton(QStringLiteral("Add Countdown Timer"), body);
+	createCountdownTimerButton->setToolTip(
+		QStringLiteral("Adds only the countdown timer as a centered Browser Source."));
+	quickAddRow->addWidget(createStartingScreenButton);
+	quickAddRow->addWidget(createCountdownTimerButton);
+	layout->addLayout(quickAddRow);
+
 	outputPathLabel = new QLabel(body);
 	outputPathLabel->setWordWrap(true);
 	outputPathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -380,6 +458,7 @@ void TempestControlDeck::SaveState()
 {
 	if (loadingProfile || activeProfileId.isEmpty())
 		return;
+	activeProfileDocument.insert(QStringLiteral("schemaVersion"), 2);
 	config_t *config = App()->GetUserConfig();
 	SaveModeState(activeModeId);
 	activeProfileDocument.insert(QStringLiteral("activeMode"), activeModeId);
@@ -387,6 +466,10 @@ void TempestControlDeck::SaveState()
 	activeProfileDocument.insert(QStringLiteral("rotationMode"), messageOrder->currentData().toString());
 	activeProfileDocument.insert(QStringLiteral("messagePlaylist"), messagePlaylist->currentData().toString());
 	activeProfileDocument.insert(QStringLiteral("countdownMinutes"), countdownMinutes->value());
+	activeProfileDocument.insert(QStringLiteral("fontFamily"), overlayFont->currentFont().family());
+	activeProfileDocument.insert(QStringLiteral("textColor"), textColor);
+	activeProfileDocument.insert(QStringLiteral("visualTheme"), CurrentVisualTheme());
+	activeProfileDocument.insert(QStringLiteral("visualProfile"), CurrentVisualTheme());
 	WriteProfileDocument(activeProfileId, activeProfileDocument);
 	config_set_string(config, ConfigSection, "ContentProfile", activeProfileId.toUtf8().constData());
 	config_set_string(config, ConfigSection, "OverlayMode", activeModeId.toUtf8().constData());
@@ -484,7 +567,7 @@ QJsonObject TempestControlDeck::CreateProfileDocument(const QString &name, bool 
 {
 	config_t *config = App()->GetUserConfig();
 	QJsonObject profile;
-	profile.insert(QStringLiteral("schemaVersion"), 1);
+	profile.insert(QStringLiteral("schemaVersion"), 2);
 	profile.insert(QStringLiteral("name"), name);
 	profile.insert(QStringLiteral("includeGlobalMessages"), true);
 	const QString configuredMode = migrateExisting ? ConfigString("OverlayMode", "starting")
@@ -498,6 +581,10 @@ QJsonObject TempestControlDeck::CreateProfileDocument(const QString &name, bool 
 	profile.insert(QStringLiteral("rotationMode"), QStringLiteral("sequential"));
 	profile.insert(QStringLiteral("messagePlaylist"), QStringLiteral("auto"));
 	profile.insert(QStringLiteral("countdownMinutes"), configuredCountdown > 0 ? configuredCountdown : 10);
+	profile.insert(QStringLiteral("fontFamily"), QStringLiteral("Segoe UI"));
+	profile.insert(QStringLiteral("textColor"), QStringLiteral("#BDF6FF"));
+	profile.insert(QStringLiteral("visualTheme"), QStringLiteral("tempest"));
+	profile.insert(QStringLiteral("visualProfile"), QStringLiteral("tempest"));
 
 	QJsonObject modes;
 	for (const ModeDefinition &mode : Modes) {
@@ -639,6 +726,8 @@ bool TempestControlDeck::LoadContentProfile(const QString &profileId)
 		QSignalBlocker blockMessageOrder(messageOrder);
 		QSignalBlocker blockMessagePlaylist(messagePlaylist);
 		QSignalBlocker blockCountdown(countdownMinutes);
+		QSignalBlocker blockFont(overlayFont);
+		QSignalBlocker blockTheme(overlayTheme);
 		const int profileIndex = contentProfile->findData(profileId);
 		if (profileIndex >= 0)
 			contentProfile->setCurrentIndex(profileIndex);
@@ -652,6 +741,19 @@ bool TempestControlDeck::LoadContentProfile(const QString &profileId)
 		messagePlaylist->setCurrentIndex(playlistIndex >= 0 ? playlistIndex : 0);
 		countdownMinutes->setValue(
 			std::clamp(activeProfileDocument.value(QStringLiteral("countdownMinutes")).toInt(10), 1, 180));
+		overlayFont->setCurrentFont(QFont(activeProfileDocument.value(QStringLiteral("fontFamily"))
+						      .toString(QStringLiteral("Segoe UI"))));
+		const QString savedTheme = activeProfileDocument.value(QStringLiteral("visualProfile"))
+						   .toString(activeProfileDocument.value(QStringLiteral("visualTheme"))
+							     .toString(QStringLiteral("tempest")));
+		const int themeIndex = overlayTheme->findData(savedTheme);
+		overlayTheme->setCurrentIndex(themeIndex >= 0 ? themeIndex : 0);
+		const QString savedTextColor =
+			activeProfileDocument.value(QStringLiteral("textColor")).toString(QStringLiteral("#BDF6FF"));
+		textColor = QRegularExpression(QStringLiteral("^#[0-9A-Fa-f]{6}$")).match(savedTextColor).hasMatch()
+				    ? savedTextColor.toUpper()
+				    : QStringLiteral("#BDF6FF");
+		UpdateTextColorButton();
 		const QString mode =
 			activeProfileDocument.value(QStringLiteral("activeMode")).toString(QStringLiteral("starting"));
 		const int modeIndex = overlayMode->findData(mode);
@@ -2027,12 +2129,23 @@ void TempestControlDeck::WatchContentProfileFiles()
 	const QStringList watched = rotationLibraryWatcher->files();
 	if (!watched.isEmpty())
 		rotationLibraryWatcher->removePaths(watched);
+	const QStringList watchedDirectories = rotationLibraryWatcher->directories();
+	if (!watchedDirectories.isEmpty())
+		rotationLibraryWatcher->removePaths(watchedDirectories);
 	const QStringList candidates = {globalRotationLibraryPath, globalMessageVariablesPath, rotationLibraryPath,
 					messageVariablesPath, ProfileFilePath(activeProfileId)};
-	for (const QString &path : candidates) {
+	QStringList allCandidates = candidates;
+	const QDir visualProfileDirectory(TempestVisualProfiles::Directory(overlayDirectory));
+	for (const QString &filename :
+	     visualProfileDirectory.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name))
+		allCandidates.push_back(visualProfileDirectory.filePath(filename));
+	for (const QString &path : allCandidates) {
 		if (!path.isEmpty() && QFileInfo::exists(path))
 			rotationLibraryWatcher->addPath(path);
 	}
+	const QString visualDirectory = TempestVisualProfiles::Directory(overlayDirectory);
+	if (QFileInfo(visualDirectory).isDir())
+		rotationLibraryWatcher->addPath(visualDirectory);
 }
 
 void TempestControlDeck::ChangeContentProfile(int index)
@@ -2132,9 +2245,43 @@ void TempestControlDeck::OpenContentProfileFolder()
 		SetStatus(QStringLiteral("Unable to open the content profile folder."), true);
 }
 
+void TempestControlDeck::RefreshVisualProfiles(const QString &selectProfile)
+{
+	const QString selected = selectProfile.isEmpty() ? CurrentVisualTheme() : selectProfile;
+	visualProfiles = TempestVisualProfiles::Load(overlayDirectory);
+	if (!overlayTheme)
+		return;
+	QSignalBlocker blocker(overlayTheme);
+	overlayTheme->clear();
+	for (const TempestVisualProfiles::Profile &profile : visualProfiles)
+		overlayTheme->addItem(QStringLiteral("%1  ·  %2").arg(profile.category, profile.name), profile.id);
+	const int index = overlayTheme->findData(selected);
+	overlayTheme->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+TempestVisualProfiles::Profile TempestControlDeck::VisualProfile(const QString &id) const
+{
+	return TempestVisualProfiles::Find(visualProfiles, id.isEmpty() ? CurrentVisualTheme() : id);
+}
+
+void TempestControlDeck::OpenVisualProfileFolder()
+{
+	if (overlayDirectory.isEmpty() && !EnsureOverlayDirectory())
+		return;
+	TempestVisualProfiles::EnsureSeasonalFiles(overlayDirectory);
+	const QString directory = TempestVisualProfiles::Directory(overlayDirectory);
+	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(directory)))
+		SetStatus(QStringLiteral("Unable to open the visual profile folder."), true);
+}
+
 QString TempestControlDeck::CurrentModeId() const
 {
 	return overlayMode ? overlayMode->currentData().toString() : QStringLiteral("starting");
+}
+
+QString TempestControlDeck::CurrentVisualTheme() const
+{
+	return overlayTheme ? overlayTheme->currentData().toString() : QStringLiteral("tempest");
 }
 
 QString TempestControlDeck::CurrentModeLabel() const
@@ -2152,7 +2299,12 @@ void TempestControlDeck::UpdateOverlayPath()
 	if (overlayDirectory.isEmpty())
 		return;
 	const ModeDefinition &mode = FindMode(activeModeId);
-	overlayPath = QDir(overlayDirectory).filePath(QString::fromUtf8(mode.filename));
+	const QString profilePrefix = CurrentVisualTheme() == QStringLiteral("tempest")
+					? QString()
+					: TempestVisualProfiles::SafeId(CurrentVisualTheme()) + QLatin1Char('-');
+	const QString filename = profilePrefix +
+				 QString::fromUtf8(mode.filename);
+	overlayPath = QDir(overlayDirectory).filePath(filename);
 	outputPathLabel->setText(QStringLiteral("Overlay file: %1").arg(QDir::toNativeSeparators(overlayPath)));
 	createSourceButton->setText(
 		QStringLiteral("Create / Update %1 Overlay Source").arg(QString::fromUtf8(mode.label)));
@@ -2195,7 +2347,7 @@ void TempestControlDeck::RenderOverlay()
 			return;
 		}
 
-		QByteArray html = BuildOverlayHtml(modeId).toUtf8();
+		QByteArray html = BuildOverlayHtml(modeId, true, true, QStringLiteral("tempest")).toUtf8();
 		if (file.write(html) != html.size() || !file.commit()) {
 			SetStatus(QStringLiteral("%1 overlay save failed: %2")
 					  .arg(QString::fromUtf8(mode.label), file.errorString()),
@@ -2212,13 +2364,119 @@ void TempestControlDeck::RenderOverlay()
 				  true);
 			return;
 		}
-		const QByteArray portraitHtml = BuildPortraitOverlayHtml(modeId).toUtf8();
+		const QByteArray portraitHtml =
+			BuildPortraitOverlayHtml(modeId, true, true, QStringLiteral("tempest")).toUtf8();
 		if (portraitFile.write(portraitHtml) != portraitHtml.size() || !portraitFile.commit()) {
 			SetStatus(QStringLiteral("Portrait %1 overlay save failed: %2")
 					  .arg(QString::fromUtf8(mode.label), portraitFile.errorString()),
 				  true);
 			return;
 		}
+
+		const QFileInfo modeInfo(QString::fromUtf8(mode.filename));
+		const QString staticFilename = modeInfo.completeBaseName() + QStringLiteral("-static.html");
+		QSaveFile staticFile(QDir(overlayDirectory).filePath(staticFilename));
+		if (!staticFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			SetStatus(QStringLiteral("Static %1 overlay write failed: %2")
+					  .arg(QString::fromUtf8(mode.label), staticFile.errorString()),
+				  true);
+			return;
+		}
+		const QByteArray staticHtml =
+			BuildOverlayHtml(modeId, false, true, QStringLiteral("tempest")).toUtf8();
+		if (staticFile.write(staticHtml) != staticHtml.size() || !staticFile.commit()) {
+			SetStatus(QStringLiteral("Static %1 overlay save failed: %2")
+					  .arg(QString::fromUtf8(mode.label), staticFile.errorString()),
+				  true);
+			return;
+		}
+
+		QSaveFile staticPortraitFile(
+			QDir(overlayDirectory).filePath(QStringLiteral("portrait-%1").arg(staticFilename)));
+		if (!staticPortraitFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			SetStatus(QStringLiteral("Static portrait %1 overlay write failed: %2")
+					  .arg(QString::fromUtf8(mode.label), staticPortraitFile.errorString()),
+				  true);
+			return;
+		}
+		const QByteArray staticPortraitHtml =
+			BuildPortraitOverlayHtml(modeId, false, true, QStringLiteral("tempest")).toUtf8();
+		if (staticPortraitFile.write(staticPortraitHtml) != staticPortraitHtml.size() ||
+		    !staticPortraitFile.commit()) {
+			SetStatus(QStringLiteral("Static portrait %1 overlay save failed: %2")
+					  .arg(QString::fromUtf8(mode.label), staticPortraitFile.errorString()),
+				  true);
+			return;
+		}
+
+		auto writeProfileMode = [this, &modeId](const QString &filename, bool portrait, bool reactive,
+						     const QString &profileId) {
+			QSaveFile seasonalFile(QDir(overlayDirectory).filePath(filename));
+			if (!seasonalFile.open(QIODevice::WriteOnly | QIODevice::Text))
+				return false;
+			const QByteArray seasonalHtml =
+				(portrait ? BuildPortraitOverlayHtml(modeId, reactive, true, profileId)
+					  : BuildOverlayHtml(modeId, reactive, true, profileId))
+					.toUtf8();
+			return seasonalFile.write(seasonalHtml) == seasonalHtml.size() && seasonalFile.commit();
+		};
+		const TempestVisualProfiles::Profile selectedProfile = VisualProfile();
+		if (selectedProfile.id != QStringLiteral("tempest")) {
+			const QString baseName = QFileInfo(QString::fromUtf8(mode.filename)).completeBaseName();
+			const QString prefix = TempestVisualProfiles::SafeId(selectedProfile.id);
+			if (!writeProfileMode(prefix + QLatin1Char('-') + QString::fromUtf8(mode.filename), false, true,
+					      selectedProfile.id) ||
+			    !writeProfileMode(prefix + QStringLiteral("-portrait-") + baseName + QStringLiteral(".html"),
+					      true, true, selectedProfile.id) ||
+			    !writeProfileMode(prefix + QLatin1Char('-') + baseName + QStringLiteral("-static.html"),
+					      false, false, selectedProfile.id) ||
+			    !writeProfileMode(prefix + QStringLiteral("-portrait-") + baseName +
+							     QStringLiteral("-static.html"),
+					      true, false, selectedProfile.id)) {
+				SetStatus(QStringLiteral("%1 %2 overlay save failed.")
+						  .arg(selectedProfile.name, QString::fromUtf8(mode.label)),
+					  true);
+				return;
+			}
+		}
+	}
+
+	auto writeStandaloneStarting = [this](const QString &filename, bool reactive, bool portrait,
+						const QString &theme) {
+		QSaveFile file(QDir(overlayDirectory).filePath(filename));
+		if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+			return false;
+		const QByteArray html =
+			(portrait ? BuildPortraitOverlayHtml(QStringLiteral("starting"), reactive, false, theme)
+				  : BuildOverlayHtml(QStringLiteral("starting"), reactive, false, theme))
+					.toUtf8();
+		return file.write(html) == html.size() && file.commit();
+	};
+	const TempestVisualProfiles::Profile selectedProfile = VisualProfile();
+	bool seasonalStartingSaved = true;
+	if (selectedProfile.id != QStringLiteral("tempest")) {
+		const QString prefix = TempestVisualProfiles::SafeId(selectedProfile.id);
+		seasonalStartingSaved =
+			writeStandaloneStarting(prefix + QStringLiteral("-starting-screen.html"), true, false,
+						selectedProfile.id) &&
+			writeStandaloneStarting(prefix + QStringLiteral("-starting-screen-static.html"), false, false,
+						selectedProfile.id) &&
+			writeStandaloneStarting(prefix + QStringLiteral("-portrait-starting-screen.html"), true, true,
+						selectedProfile.id) &&
+			writeStandaloneStarting(prefix + QStringLiteral("-portrait-starting-screen-static.html"), false,
+						true, selectedProfile.id);
+	}
+	if (!writeStandaloneStarting(QStringLiteral("starting-screen.html"), true, false,
+				     QStringLiteral("tempest")) ||
+	    !writeStandaloneStarting(QStringLiteral("starting-screen-static.html"), false, false,
+				     QStringLiteral("tempest")) ||
+	    !writeStandaloneStarting(QStringLiteral("portrait-starting-screen.html"), true, true,
+				     QStringLiteral("tempest")) ||
+	    !writeStandaloneStarting(QStringLiteral("portrait-starting-screen-static.html"), false, true,
+				     QStringLiteral("tempest")) ||
+	    !seasonalStartingSaved) {
+		SetStatus(QStringLiteral("Standalone starting screen save failed."), true);
+		return;
 	}
 	RenderVaultElements();
 
@@ -2227,8 +2485,11 @@ void TempestControlDeck::RenderOverlay()
 	SetStatus(QStringLiteral("Overlay synchronized // revision %1").arg(renderRevision));
 }
 
-QString TempestControlDeck::BuildOverlayStateJson(const QString &modeId, bool vaultElement) const
+QString TempestControlDeck::BuildOverlayStateJson(const QString &modeId, bool vaultElement, bool audioReactive,
+						  const QString &visualTheme) const
 {
+	const QString theme = visualTheme.isEmpty() ? CurrentVisualTheme() : visualTheme;
+	const TempestVisualProfiles::Profile visualProfile = VisualProfile(theme);
 	const QString requestedMode = modeId.isEmpty() ? activeModeId : modeId;
 	const ModeDefinition &mode = FindMode(requestedMode);
 	const QJsonObject modes = activeProfileDocument.value(QStringLiteral("modes")).toObject();
@@ -2272,6 +2533,19 @@ QString TempestControlDeck::BuildOverlayStateJson(const QString &modeId, bool va
 	state.insert(QStringLiteral("rotationMs"), rotationSeconds->value() * 1000);
 	state.insert(QStringLiteral("rotationMode"), messageOrder->currentData().toString());
 	state.insert(QStringLiteral("messagePlaylist"), messagePlaylist->currentData().toString());
+	state.insert(QStringLiteral("audioReactive"), audioReactive);
+	state.insert(QStringLiteral("visualTheme"), theme);
+	state.insert(QStringLiteral("visualMotif"), visualProfile.motif);
+	state.insert(QStringLiteral("profileAccent"), visualProfile.accent);
+	state.insert(QStringLiteral("profileSecondary"), visualProfile.secondary);
+	state.insert(QStringLiteral("profileHighlight"), visualProfile.highlight);
+	state.insert(QStringLiteral("hueBase"), visualProfile.hueBase);
+	state.insert(QStringLiteral("hueSpan"), visualProfile.hueSpan);
+	state.insert(QStringLiteral("glowGain"), visualProfile.glowGain);
+	state.insert(QStringLiteral("motionGain"), visualProfile.motionGain);
+	state.insert(QStringLiteral("fontFamily"), overlayFont ? overlayFont->currentFont().family()
+						       : QStringLiteral("Segoe UI"));
+	state.insert(QStringLiteral("textColor"), textColor);
 	const qint64 requestedEnd = useEditor ? countdownEndMs
 					      : qint64(modeState.value(QStringLiteral("countdownEndMs")).toDouble());
 	const bool requestedRunning = useEditor ? countdownRunning
@@ -2282,9 +2556,12 @@ QString TempestControlDeck::BuildOverlayStateJson(const QString &modeId, bool va
 	return stateJson;
 }
 
-QString TempestControlDeck::BuildOverlayHtml(const QString &modeId) const
+QString TempestControlDeck::BuildOverlayHtml(const QString &modeId, bool audioReactive, bool includeCountdown,
+					     const QString &visualTheme) const
 {
-	const QString stateJson = BuildOverlayStateJson(modeId, false);
+	const QString theme = visualTheme.isEmpty() ? CurrentVisualTheme() : visualTheme;
+	const TempestVisualProfiles::Profile profile = VisualProfile(theme);
+	const QString stateJson = BuildOverlayStateJson(modeId, false, audioReactive, theme);
 
 	QString html = QString::fromUtf8(R"TEMPEST(<!doctype html>
 <html lang="en">
@@ -2331,6 +2608,71 @@ async function telemetry(){let data={};try{const response=await fetch('./telemet
 </body>
 </html>)TEMPEST");
 	html.replace(QStringLiteral("{{STATE_JSON}}"), stateJson);
+	html.replace(QStringLiteral("<meta name=\"tempest-orientation\" content=\"landscape\">"),
+		     QStringLiteral("<meta name=\"tempest-orientation\" content=\"landscape\"><meta name=\"tempest-reactivity\" content=\"%1\">")
+			     .arg(audioReactive ? QStringLiteral("audio") : QStringLiteral("static")));
+	QString cssFont = overlayFont ? overlayFont->currentFont().family() : QStringLiteral("Segoe UI");
+	cssFont.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+	cssFont.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+	html.replace(QStringLiteral(":root{"),
+		     QStringLiteral(":root{--tempest-font:\"%1\";--text-color:%2;").arg(cssFont, textColor));
+	html.replace(QStringLiteral("font-family:\"Segoe UI\",Arial,sans-serif"),
+		     QStringLiteral("font-family:var(--tempest-font),Arial,sans-serif"));
+	html.replace(QStringLiteral("color:var(--ice)"), QStringLiteral("color:var(--text-color)"));
+	if (profile.id != QStringLiteral("tempest")) {
+		QString profileCss = QString::fromUtf8(R"TEMPESTCSS(
+/* Dynamic seasonal visual-profile scene family. */
+:root{--void:#08030c;--panel:rgba(14,5,20,.9);--cyan:#ff7a18;--ice:#fff1d0;--blue:#7b2cff;--deep:#260735;--muted:#b99ac7;--danger:#b7ff4a}
+body:before{background:repeating-linear-gradient(0deg,color-mix(in srgb,var(--cyan) 4%,transparent) 0,color-mix(in srgb,var(--cyan) 4%,transparent) 1px,transparent 1px,transparent 5px),radial-gradient(circle at 50% 54%,color-mix(in srgb,var(--blue) 14%,transparent),transparent 48%)}
+.frame{border-color:color-mix(in srgb,var(--cyan) 54%,transparent);background:linear-gradient(135deg,color-mix(in srgb,var(--blue) 7%,transparent),transparent 28%,transparent 72%,color-mix(in srgb,var(--cyan) 6%,transparent));box-shadow:inset 0 0 90px color-mix(in srgb,var(--blue) 10%,transparent),0 0 var(--glow) color-mix(in srgb,var(--cyan) 22%,transparent)}
+.frame:before,.frame:after{height:3px;background:linear-gradient(90deg,transparent,var(--cyan),#b7ff4a,transparent)}
+.core{border-radius:50% 50% 45% 55%;background:color-mix(in srgb,var(--cyan) 18%,transparent);box-shadow:0 0 var(--glow) var(--cyan),inset 0 0 8px #b7ff4a}
+.status{border-color:color-mix(in srgb,var(--cyan) 58%,transparent);border-left:3px solid var(--cyan);background:linear-gradient(90deg,rgba(8,3,12,.94),rgba(38,7,53,.78))}
+.kicker{color:#b7ff4a;text-shadow:0 0 var(--glow) color-mix(in srgb,#b7ff4a 70%,transparent)}
+.title{color:var(--text-color);text-shadow:2px 2px 0 color-mix(in srgb,var(--blue) 75%,transparent),0 0 var(--glow) var(--cyan)}
+.rule{height:2px;background:linear-gradient(90deg,transparent,var(--blue),var(--cyan),#b7ff4a,var(--cyan),var(--blue),transparent)}
+.rule:after{background:#b7ff4a;box-shadow:0 0 18px #b7ff4a}
+.reactor{border-color:color-mix(in srgb,var(--cyan) 48%,transparent);border-radius:44% 56% 48% 52%;box-shadow:0 0 var(--glow) color-mix(in srgb,var(--blue) 62%,transparent)}
+.reactor:before{border-style:solid;border-color:color-mix(in srgb,#b7ff4a 45%,transparent)}.reactor:after{border-color:color-mix(in srgb,var(--cyan) 55%,transparent)}
+.corner{border-color:var(--cyan);filter:drop-shadow(0 0 8px color-mix(in srgb,var(--cyan) 65%,transparent))}
+.corner:after{content:"";position:absolute;width:46px;height:46px;background:repeating-conic-gradient(from 0deg,color-mix(in srgb,#b7ff4a 38%,transparent) 0 1deg,transparent 1deg 15deg);border-radius:50%;opacity:.65}.c1:after{left:-3px;top:-3px}.c2:after{right:-3px;top:-3px}.c3:after{left:-3px;bottom:-3px}.c4:after{right:-3px;bottom:-3px}
+.bottom{color:#c9a9d7}.packet{color:#b7ff4a;text-shadow:0 0 var(--glow) #b7ff4a}.line{background:linear-gradient(90deg,var(--deep),var(--cyan),#b7ff4a,var(--deep))}.eq i{background:linear-gradient(to top,var(--blue),var(--cyan),#b7ff4a)}
+)TEMPESTCSS");
+		profileCss.replace(QStringLiteral("#08030c"), profile.background, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("rgba(14,5,20,.9)"), profile.panel);
+		profileCss.replace(QStringLiteral("#ff7a18"), profile.accent, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#fff1d0"), profile.highlight, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#7b2cff"), profile.secondary, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#260735"), profile.panel, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b99ac7"), profile.muted, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b7ff4a"), profile.highlight, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#c9a9d7"), profile.muted, Qt::CaseInsensitive);
+		if (profile.motif == QStringLiteral("frost"))
+			profileCss += QStringLiteral(".frame{clip-path:polygon(2% 0,98% 0,100% 3%,100% 97%,98% 100%,2% 100%,0 97%,0 3%)}.reactor{border-radius:0;transform:translate(-50%,-50%) rotate(45deg) scale(var(--reactorScale))}.corner:after{background:repeating-conic-gradient(from 45deg,color-mix(in srgb,var(--ice) 45%,transparent) 0 1deg,transparent 1deg 30deg)}");
+		else if (profile.motif == QStringLiteral("bloom"))
+			profileCss += QStringLiteral(".frame{clip-path:none;border-radius:44px 8px}.reactor{border-radius:52% 48% 57% 43%}.corner{border-radius:50% 12%}.corner:after{background:repeating-conic-gradient(from 0deg,color-mix(in srgb,var(--ice) 32%,transparent) 0 8deg,transparent 8deg 45deg)}");
+		else if (profile.motif == QStringLiteral("solar"))
+			profileCss += QStringLiteral(".frame{clip-path:polygon(0 0,94% 0,100% 10%,100% 100%,6% 100%,0 90%)}.reactor{border-width:2px;box-shadow:0 0 calc(var(--glow)*1.45) var(--cyan)}.corner:after{background:repeating-conic-gradient(from 0deg,color-mix(in srgb,var(--ice) 48%,transparent) 0 2deg,transparent 2deg 22deg)}");
+		else if (profile.motif != QStringLiteral("haunted"))
+			profileCss += QStringLiteral(".reactor{border-radius:50%}.core{border-radius:0}.corner:after{display:none}");
+		html.replace(QStringLiteral("</style>"), profileCss + QStringLiteral("</style>"));
+		html.replace(QStringLiteral("content=\"landscape\""),
+			     QStringLiteral("content=\"landscape\"><meta name=\"tempest-theme\" content=\"%1\"")
+				     .arg(profile.id));
+		html.replace(QStringLiteral("TEMPEST BROADCAST // STREAM OVERLAY"),
+			     profile.header);
+		html.replace(QStringLiteral("LIVE PRODUCTION"), profile.footerLeft);
+		html.replace(QStringLiteral("STREAM READY"), profile.footerCenter);
+		html.replace(QStringLiteral("TEMPEST BROADCAST</span></footer>"),
+			     profile.footerRight + QStringLiteral("</span></footer>"));
+	}
+	html.replace(QStringLiteral("let palette=String(data.reactionPalette||'tempest'),base=190,span=105;"),
+		     QStringLiteral("let palette=String(data.reactionPalette||'tempest'),base=Number(state.hueBase??190),span=Number(state.hueSpan??105);"));
+	html.replace(QStringLiteral("motion=reduced?0:Math.max(0,Math.min(2,number(data.reactionMotion,1))),glowGain=Math.max(0,Math.min(2,number(data.reactionGlow,1)));"),
+		     QStringLiteral("motion=reduced?0:Math.max(0,Math.min(2,number(data.reactionMotion,1)*(Number(state.motionGain)||1))),glowGain=Math.max(0,Math.min(2,number(data.reactionGlow,1)*(Number(state.glowGain)||1)));"));
+	if (!includeCountdown)
+		html.replace(QStringLiteral("</style>"),
+			     QStringLiteral(".countdown{display:none!important}</style>"));
 	// Poll local telemetry at the reactor's 10 Hz publication rate. The adjusted
 	// envelope decay preserves the previous 60 ms visual response curve.
 	html.replace(QStringLiteral("audio*.74"), QStringLiteral("audio*.606"));
@@ -2340,12 +2682,19 @@ async function telemetry(){let data={};try{const response=await fetch('./telemet
 			"async function telemetry(){let data={};try{const response=await fetch('./telemetry.json?t='+Date.now(),{cache:'no-store'});if(response.ok)data=await response.json()}catch(_){}"),
 		QStringLiteral(
 			"let tempestTelemetry={};window.addEventListener('tempestTelemetry',event=>{tempestTelemetry=event.detail||{}});function telemetry(){const data=tempestTelemetry;"));
+	if (!audioReactive) {
+		html.replace(
+			QStringLiteral("function telemetry(){const data=tempestTelemetry;"),
+			QStringLiteral(
+				"function telemetry(){const data={reducedMotion:true,reactionMotion:0,reactionGlow:0,level:0,pulse:0};"));
+	}
 	return html;
 }
 
-QString TempestControlDeck::BuildPortraitOverlayHtml(const QString &modeId) const
+QString TempestControlDeck::BuildPortraitOverlayHtml(const QString &modeId, bool audioReactive, bool includeCountdown,
+						     const QString &visualTheme) const
 {
-	QString html = BuildOverlayHtml(modeId);
+	QString html = BuildOverlayHtml(modeId, audioReactive, includeCountdown, visualTheme);
 	html.replace(QStringLiteral("content=\"1920x1080\""), QStringLiteral("content=\"1080x1920\""));
 	html.replace(QStringLiteral("content=\"landscape\""), QStringLiteral("content=\"portrait\""));
 	html.replace(QStringLiteral("TEMPEST BROADCAST // STREAM OVERLAY"),
@@ -2366,8 +2715,11 @@ QString TempestControlDeck::BuildPortraitOverlayHtml(const QString &modeId) cons
 	return html;
 }
 
-QString TempestControlDeck::BuildVaultElementHtml(const QString &elementId, int width, int height) const
+QString TempestControlDeck::BuildVaultElementHtml(const QString &elementId, int width, int height,
+						  bool audioReactive, const QString &visualTheme) const
 {
+	const QString theme = visualTheme.isEmpty() ? CurrentVisualTheme() : visualTheme;
+	const TempestVisualProfiles::Profile profile = VisualProfile(theme);
 	const bool portrait = elementId.startsWith(QStringLiteral("portrait-"));
 	const QString componentId = portrait ? elementId.mid(9) : elementId;
 	QString body;
@@ -2495,6 +2847,38 @@ shrToggle.addEventListener('click',()=>{if(shrAudio.paused)shrAudio.play().catch
 		}
 	}
 
+	if (profile.id != QStringLiteral("tempest")) {
+		QString profileCss = QString::fromUtf8(R"TEMPESTCSS(
+/* Dynamic seasonal visual-profile component family. */
+:root{--cyan:#ff7a18;--ice:#fff1d0;--blue:#7b2cff;--deep:#260735;--muted:#b99ac7}
+body{background:radial-gradient(circle at 50% 50%,rgba(123,44,255,.08),transparent 58%)}
+.frame,.telemetry-plate,.alert-popup,.operator-lower-third,.radio-player,.archive-ticker,.signal-rail,header,footer,main{border-color:color-mix(in srgb,var(--cyan) 58%,transparent)!important;background-color:rgba(10,3,15,.86)!important;box-shadow:inset 0 0 var(--glow) color-mix(in srgb,var(--blue) 22%,transparent),0 0 var(--glow) color-mix(in srgb,var(--cyan) 20%,transparent)}
+.frame:before,.frame:after,.line,.radio-progress i,.track i{background:linear-gradient(90deg,var(--blue),var(--cyan),#b7ff4a)!important}
+.core,.mark,.beacon,.radio-mark,.orbit-badge{border-color:var(--cyan)!important;box-shadow:0 0 var(--glow) var(--cyan),inset 0 0 12px color-mix(in srgb,#b7ff4a 24%,transparent)!important}
+.kicker,small,strong,.packet,.sig,.radio-info p{color:#b7ff4a!important;text-shadow:0 0 var(--glow) color-mix(in srgb,#b7ff4a 72%,transparent)}
+h1,h2,.title,.countdown{color:var(--text-color)!important;text-shadow:2px 2px 0 color-mix(in srgb,var(--blue) 72%,transparent),0 0 var(--glow) var(--cyan)!important}
+.eq i,.beacon i{background:linear-gradient(to top,var(--blue),var(--cyan),#b7ff4a)!important}.rule{background:linear-gradient(90deg,transparent,var(--blue),var(--cyan),#b7ff4a,var(--cyan),var(--blue),transparent)!important}
+)TEMPESTCSS");
+		profileCss.replace(QStringLiteral("#ff7a18"), profile.accent, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#fff1d0"), profile.highlight, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#7b2cff"), profile.secondary, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#260735"), profile.panel, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b99ac7"), profile.muted, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b7ff4a"), profile.highlight, Qt::CaseInsensitive);
+		if (profile.motif == QStringLiteral("frost"))
+			profileCss += QStringLiteral(".frame,.telemetry-plate,.alert-popup,.operator-lower-third,.radio-player{clip-path:polygon(2% 0,98% 0,100% 5%,100% 95%,98% 100%,2% 100%,0 95%,0 5%)!important}.core,.beacon,.radio-mark{border-radius:0!important}");
+		else if (profile.motif == QStringLiteral("bloom"))
+			profileCss += QStringLiteral(".frame,.telemetry-plate,.alert-popup,.operator-lower-third,.radio-player{clip-path:none!important;border-radius:22px 6px!important}.core,.beacon,.radio-mark{border-radius:52% 48% 58% 42%!important}");
+		else if (profile.motif == QStringLiteral("solar"))
+			profileCss += QStringLiteral(".frame,.telemetry-plate,.alert-popup,.operator-lower-third,.radio-player{clip-path:polygon(0 0,94% 0,100% 18%,100% 100%,6% 100%,0 82%)!important}.core,.beacon,.radio-mark{border-radius:50%!important}");
+		componentCss += profileCss;
+		body.replace(QStringLiteral("TEMPEST BROADCAST // CREATOR CHANNEL"),
+			     profile.header);
+		body.replace(QStringLiteral("STREAM EVENT"), profile.eventLabel);
+		body.replace(QStringLiteral("RADIO PLAYER"), profile.footerRight);
+		body.replace(QStringLiteral(">TB<"), QStringLiteral(">%1<").arg(profile.id.left(2).toUpper()));
+	}
+
 	QString html = QString::fromUtf8(
 		R"TEMPEST(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="tempest-size" content="{{WIDTH}}x{{HEIGHT}}"><meta name="tempest-orientation" content="{{ORIENTATION}}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
 :root{--cyan:#45d9ff;--ice:#bdf6ff;--blue:#0c7ccb;--deep:#06345d;--muted:#748fa4;--glow:12px;--audioAlpha:.04;--coreScale:1;--reactorScale:.88;--reactorOpacity:.14;--titleScale:1;--audioScale:1;--audioLift:0px;--scanlineOpacity:.18;--footerPulse:.35;--audioFill:20%}*{box-sizing:border-box}html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;color:var(--ice);font-family:"Segoe UI",Arial,sans-serif}{{COMPONENT_CSS}}body.reduced-motion *{animation:none!important;transition:none!important}@keyframes pulse{50%{opacity:.55}}@keyframes sweep{from{transform:translateX(-15%)}to{transform:translateX(620%)}}@keyframes orbit{to{transform:rotate(360deg)}}@keyframes messagePulse{50%{opacity:.55;filter:brightness(1.35)}}@keyframes messageGlitch{0%,100%{filter:none}25%{filter:drop-shadow(3px 0 var(--lineAccent,var(--cyan)))}50%{filter:drop-shadow(-3px 0 var(--lineAccent,var(--cyan)))}75%{filter:brightness(1.6)}}@keyframes messageAlert{to{filter:brightness(1.65);letter-spacing:.36em}}
@@ -2506,7 +2890,29 @@ const state=JSON.parse(document.getElementById('tempest-state').textContent),roo
 	html.replace(QStringLiteral("{{ORIENTATION}}"), portrait ? QStringLiteral("portrait") : QStringLiteral("landscape"));
 	html.replace(QStringLiteral("{{COMPONENT_CSS}}"), componentCss);
 	html.replace(QStringLiteral("{{BODY}}"), body);
-	html.replace(QStringLiteral("{{STATE_JSON}}"), BuildOverlayStateJson(QStringLiteral("starting"), true));
+	html.replace(QStringLiteral("{{STATE_JSON}}"),
+		     BuildOverlayStateJson(QStringLiteral("starting"), true, audioReactive, theme));
+	html.replace(QStringLiteral("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"),
+		     QStringLiteral("<meta name=\"tempest-reactivity\" content=\"%1\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+			     .arg(audioReactive ? QStringLiteral("audio") : QStringLiteral("static")));
+	QString cssFont = overlayFont ? overlayFont->currentFont().family() : QStringLiteral("Segoe UI");
+	cssFont.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+	cssFont.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+	html.replace(QStringLiteral(":root{"),
+		     QStringLiteral(":root{--tempest-font:\"%1\";--text-color:%2;").arg(cssFont, textColor));
+	html.replace(QStringLiteral("font-family:\"Segoe UI\",Arial,sans-serif"),
+		     QStringLiteral("font-family:var(--tempest-font),Arial,sans-serif"));
+	html.replace(QStringLiteral("color:var(--ice)"), QStringLiteral("color:var(--text-color)"));
+	if (profile.id != QStringLiteral("tempest")) {
+		const QString orientation = portrait ? QStringLiteral("portrait") : QStringLiteral("landscape");
+		html.replace(QStringLiteral("<meta name=\"tempest-orientation\" content=\"%1\">").arg(orientation),
+			     QStringLiteral("<meta name=\"tempest-orientation\" content=\"%1\"><meta name=\"tempest-theme\" content=\"%2\">")
+				     .arg(orientation, profile.id));
+	}
+	html.replace(QStringLiteral("let palette=String(data.reactionPalette||'tempest'),base=190,span=105;"),
+		     QStringLiteral("let palette=String(data.reactionPalette||'tempest'),base=Number(state.hueBase??190),span=Number(state.hueSpan??105);"));
+	html.replace(QStringLiteral("motion=reduced?0:Math.max(0,Math.min(2,number(data.reactionMotion,1))),glowGain=Math.max(0,Math.min(2,number(data.reactionGlow,1)));"),
+		     QStringLiteral("motion=reduced?0:Math.max(0,Math.min(2,number(data.reactionMotion,1)*(Number(state.motionGain)||1))),glowGain=Math.max(0,Math.min(2,number(data.reactionGlow,1)*(Number(state.glowGain)||1)));"));
 	html.replace(
 		QStringLiteral(
 			"let index=0,audio=0;function rotate(){if(!message)return;message.style.opacity='0';setTimeout(()=>{message.textContent=state.messages[index++%state.messages.length];message.style.opacity='1'},240)}rotate();if(message)setInterval(rotate,Math.max(2000,state.rotationMs||6000));"),
@@ -2539,6 +2945,12 @@ const state=JSON.parse(document.getElementById('tempest-state').textContent),roo
 			"async function telemetry(){let data={};try{const response=await fetch('../telemetry.json?t='+Date.now(),{cache:'no-store'});if(response.ok)data=await response.json()}catch(_){}"),
 		QStringLiteral(
 			"let tempestTelemetry={};window.addEventListener('tempestTelemetry',event=>{tempestTelemetry=event.detail||{}});function telemetry(){const data=tempestTelemetry;"));
+	if (!audioReactive) {
+		html.replace(
+			QStringLiteral("function telemetry(){const data=tempestTelemetry;"),
+			QStringLiteral(
+				"function telemetry(){const data={reducedMotion:true,reactionMotion:0,reactionGlow:0,level:0,pulse:0};"));
+	}
 	html.replace(QStringLiteral("+'%'},60);</script>"), QStringLiteral("+'%'},100);</script>"));
 	return html;
 }
@@ -2588,13 +3000,43 @@ bool TempestControlDeck::RenderVaultElements()
 	const QString directory = QDir(overlayDirectory).filePath(QStringLiteral("vault-elements"));
 	if (!QDir().mkpath(directory))
 		return false;
+	const TempestVisualProfiles::Profile selectedProfile = VisualProfile();
 	for (const ElementDefinition &element : elements) {
-		QSaveFile file(QDir(directory).filePath(QString::fromUtf8(element.filename)));
-		if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+		auto writeElementSet = [this, &directory, &element](const QString &filename, const QString &theme) {
+			QSaveFile file(QDir(directory).filePath(filename));
+			if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+				return false;
+			const QByteArray html = BuildVaultElementHtml(QString::fromUtf8(element.id), element.width,
+								      element.height, true, theme)
+							.toUtf8();
+			if (file.write(html) != html.size() || !file.commit())
+				return false;
+
+			const QFileInfo info(filename);
+			const QString staticFilename = info.completeBaseName() + QStringLiteral("-static.html");
+			QSaveFile staticFile(QDir(directory).filePath(staticFilename));
+			if (!staticFile.open(QIODevice::WriteOnly | QIODevice::Text))
+				return false;
+			const QByteArray staticHtml = BuildVaultElementHtml(QString::fromUtf8(element.id), element.width,
+									    element.height, false, theme)
+							      .toUtf8();
+			return staticFile.write(staticHtml) == staticHtml.size() && staticFile.commit();
+		};
+
+		const QString filename = QString::fromUtf8(element.filename);
+		if (!writeElementSet(filename, QStringLiteral("tempest")))
 			return false;
-		const QByteArray html =
-			BuildVaultElementHtml(QString::fromUtf8(element.id), element.width, element.height).toUtf8();
-		if (file.write(html) != html.size() || !file.commit())
+		if (selectedProfile.id == QStringLiteral("tempest"))
+			continue;
+		QString profileFilename = filename;
+		const QRegularExpressionMatch marker =
+			QRegularExpression(QStringLiteral("--\\d+-")).match(profileFilename);
+		if (marker.hasMatch())
+			profileFilename.insert(marker.capturedEnd(), TempestVisualProfiles::SafeId(selectedProfile.id) +
+								      QLatin1Char('-'));
+		else
+			profileFilename.prepend(TempestVisualProfiles::SafeId(selectedProfile.id) + QLatin1Char('-'));
+		if (!writeElementSet(profileFilename, selectedProfile.id))
 			return false;
 	}
 	return true;
@@ -2637,6 +3079,141 @@ void TempestControlDeck::UpdateCountdownPreview()
 	seconds %= 60;
 	countdownPreview->setText(
 		QStringLiteral("%1:%2").arg(minutes, 2, 10, QChar('0')).arg(seconds, 2, 10, QChar('0')));
+}
+
+void TempestControlDeck::ChooseTextColor()
+{
+	const QColor chosen = QColorDialog::getColor(QColor(textColor), this, QStringLiteral("Overlay Text Color"),
+						     QColorDialog::DontUseNativeDialog);
+	if (!chosen.isValid())
+		return;
+	textColor = chosen.name(QColor::HexRgb).toUpper();
+	UpdateTextColorButton();
+	QueueOverlayRender();
+}
+
+void TempestControlDeck::UpdateTextColorButton()
+{
+	if (!textColorButton)
+		return;
+	textColorButton->setText(textColor);
+	const QColor color(textColor);
+	const int lightness = color.lightness();
+	textColorButton->setStyleSheet(
+		QStringLiteral("QPushButton{background:%1;color:%2;border:1px solid #45d9ff;font-weight:700;}")
+			.arg(textColor, lightness > 145 ? QStringLiteral("#031018") : QStringLiteral("#FFFFFF")));
+}
+
+bool TempestControlDeck::SelectedQuickAddIsReactive() const
+{
+	return !quickAddStyle || quickAddStyle->currentData().toBool();
+}
+
+QString TempestControlDeck::StyledVariantPath(const QString &basePath, bool audioReactive) const
+{
+	if (audioReactive)
+		return basePath;
+	const QFileInfo info(basePath);
+	return QDir(info.absolutePath()).filePath(info.completeBaseName() + QStringLiteral("-static.html"));
+}
+
+bool TempestControlDeck::CreateOrUpdateBrowserSource(const QString &sourceName, const QString &path, int width,
+						      int height, bool centerInScene)
+{
+	OBSBasic *main = OBSBasic::Get();
+	OBSScene scene = main ? main->GetCurrentScene() : nullptr;
+	if (!scene) {
+		SetStatus(QStringLiteral("No active scene is available for the overlay source."), true);
+		return false;
+	}
+	const QByteArray sourceNameBytes = sourceName.toUtf8();
+	OBSSourceAutoRelease source = obs_get_source_by_name(sourceNameBytes.constData());
+	if (source && strcmp(obs_source_get_unversioned_id(source), "browser_source") != 0) {
+		SetStatus(QStringLiteral("A non-browser source already uses the name '%1'.").arg(sourceName), true);
+		return false;
+	}
+	if (!source) {
+		const char *sourceType = obs_get_latest_input_type_id("browser_source");
+		if (!sourceType) {
+			SetStatus(QStringLiteral("The OBS Browser Source module is not available."), true);
+			return false;
+		}
+		OBSDataAutoRelease initialSettings = obs_data_create();
+		source = obs_source_create(sourceType, sourceNameBytes.constData(), initialSettings, nullptr);
+		if (!source) {
+			SetStatus(QStringLiteral("Unable to create '%1'.").arg(sourceName), true);
+			return false;
+		}
+	}
+
+	OBSDataAutoRelease settings = obs_data_create();
+	const QByteArray nativePath = QDir::toNativeSeparators(path).toUtf8();
+	const QByteArray css =
+		QStringLiteral("body{background:rgba(0,0,0,0);margin:0;overflow:hidden;}/* tempest-revision:%1 */")
+			.arg(renderRevision)
+			.toUtf8();
+	obs_data_set_bool(settings, "is_local_file", true);
+	obs_data_set_string(settings, "local_file", nativePath.constData());
+	obs_data_set_int(settings, "width", width);
+	obs_data_set_int(settings, "height", height);
+	obs_data_set_bool(settings, "fps_custom", true);
+	obs_data_set_int(settings, "fps", 30);
+	obs_data_set_bool(settings, "shutdown", true);
+	obs_data_set_bool(settings, "restart_when_active", false);
+	obs_data_set_bool(settings, "reroute_audio", false);
+	obs_data_set_string(settings, "css", css.constData());
+	obs_source_update(source, settings);
+
+	obs_sceneitem_t *item = obs_scene_find_source_recursive(scene, sourceNameBytes.constData());
+	if (!item) {
+		item = obs_scene_add(scene, source);
+		if (item && centerInScene) {
+			obs_video_info ovi{};
+			const int canvasWidth = obs_get_video_info(&ovi) ? int(ovi.base_width) : 1920;
+			const int canvasHeight = ovi.base_height ? int(ovi.base_height) : 1080;
+			vec2 position{float(std::max(0, (canvasWidth - width) / 2)),
+				      float(std::max(0, (canvasHeight - height) / 2))};
+			obs_sceneitem_set_pos(item, &position);
+		}
+	}
+	main->SaveProject();
+	return item != nullptr;
+}
+
+void TempestControlDeck::CreateOrUpdateStartingScreen()
+{
+	RenderOverlay();
+	const bool reactive = SelectedQuickAddIsReactive();
+	obs_video_info ovi{};
+	const int width = obs_get_video_info(&ovi) ? int(ovi.base_width) : 1920;
+	const int height = ovi.base_height ? int(ovi.base_height) : 1080;
+	const QString sourceName = reactive ? QStringLiteral("Tempest // Starting Screen")
+					    : QStringLiteral("Tempest // Starting Screen Static");
+	const QString filename = CurrentVisualTheme() == QStringLiteral("tempest")
+					 ? QStringLiteral("starting-screen.html")
+					 : TempestVisualProfiles::SafeId(CurrentVisualTheme()) +
+						   QStringLiteral("-starting-screen.html");
+	const QString path = StyledVariantPath(QDir(overlayDirectory).filePath(filename), reactive);
+	if (CreateOrUpdateBrowserSource(sourceName, path, width, height, false))
+		SetStatus(QStringLiteral("Starting screen linked separately // %1")
+				  .arg(reactive ? QStringLiteral("audio reactive") : QStringLiteral("static")));
+}
+
+void TempestControlDeck::CreateOrUpdateCountdownTimer()
+{
+	RenderOverlay();
+	const bool reactive = SelectedQuickAddIsReactive();
+	const QString sourceName = reactive ? QStringLiteral("Tempest // Countdown Timer")
+					    : QStringLiteral("Tempest // Countdown Timer Static");
+	const QString filename = CurrentVisualTheme() == QStringLiteral("tempest")
+					 ? QStringLiteral("starting-soon--06-countdown.html")
+					 : QStringLiteral("starting-soon--06-%1-countdown.html")
+						   .arg(TempestVisualProfiles::SafeId(CurrentVisualTheme()));
+	const QString basePath = QDir(QDir(overlayDirectory).filePath(QStringLiteral("vault-elements")))
+					 .filePath(filename);
+	if (CreateOrUpdateBrowserSource(sourceName, StyledVariantPath(basePath, reactive), 1100, 180, true))
+		SetStatus(QStringLiteral("Countdown timer linked separately // %1")
+				  .arg(reactive ? QStringLiteral("audio reactive") : QStringLiteral("static")));
 }
 
 void TempestControlDeck::ApplySourceSettings(obs_source_t *source)

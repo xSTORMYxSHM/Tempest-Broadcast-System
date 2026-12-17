@@ -9,6 +9,8 @@
 #include <obs.hpp>
 
 #include <QCheckBox>
+#include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -17,6 +19,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QFont>
+#include <QFontComboBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -156,9 +160,13 @@ QStringList SupportedAssetFilters()
 
 const QStringList BankNames = {
 	QStringLiteral("UNASSIGNED"), QStringLiteral("AUDIO REACTIVE"), QStringLiteral("FRACTAL"),
-	QStringLiteral("AVATAR"),     QStringLiteral("TEXT"),           QStringLiteral("ALERT"),
-	QStringLiteral("OVERLAY"),
+	QStringLiteral("STATIC / NON-AUDIO"), QStringLiteral("AVATAR"), QStringLiteral("TEXT"),
+	QStringLiteral("ALERT"), QStringLiteral("OVERLAY"),
 };
+
+const QString AudioReactiveBehavior = QStringLiteral("AUDIO REACTIVE");
+const QString StaticBehavior = QStringLiteral("STATIC / NON-AUDIO");
+const QString OtherBehavior = QStringLiteral("OTHER ASSETS");
 
 QByteArray HtmlPreview(const QString &path)
 {
@@ -169,10 +177,24 @@ QByteArray HtmlPreview(const QString &path)
 	return file.read(256 * 1024);
 }
 
+bool IsStaticHtml(const QFileInfo &info, const QByteArray &html)
+{
+	return info.suffix().compare(QStringLiteral("html"), Qt::CaseInsensitive) == 0 &&
+	       (html.contains("name=\"tempest-reactivity\" content=\"static\"") ||
+		html.contains("name='tempest-reactivity' content='static'"));
+}
+
 bool IsAudioReactiveHtml(const QFileInfo &info, const QByteArray &html)
 {
 	if (info.suffix().compare(QStringLiteral("html"), Qt::CaseInsensitive) != 0) {
 		return false;
+	}
+	if (IsStaticHtml(info, html)) {
+		return false;
+	}
+	if (html.contains("name=\"tempest-reactivity\" content=\"audio\"") ||
+	    html.contains("name='tempest-reactivity' content='audio'")) {
+		return true;
 	}
 	if (info.fileName().startsWith(QStringLiteral("hud-"), Qt::CaseInsensitive) ||
 	    info.dir().dirName().compare(QStringLiteral("vault-elements"), Qt::CaseInsensitive) == 0) {
@@ -181,26 +203,132 @@ bool IsAudioReactiveHtml(const QFileInfo &info, const QByteArray &html)
 	return html.contains("tempestTelemetry") || html.contains("telemetry.json");
 }
 
+QString TitleCaseAssetWords(QString value)
+{
+	value.replace(QRegularExpression(QStringLiteral("[-_]+")), QStringLiteral(" "));
+	QStringList words = value.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+	for (QString &word : words) {
+		const QString lower = word.toLower();
+		if (lower == QStringLiteral("hud") || lower == QStringLiteral("brb") ||
+		    lower == QStringLiteral("obs") || lower == QStringLiteral("dj")) {
+			word = lower.toUpper();
+		} else if (!word.isEmpty()) {
+			word = word.left(1).toUpper() + word.mid(1).toLower();
+		}
+	}
+	return words.join(QLatin1Char(' '));
+}
+
+QString HtmlMetaContent(const QByteArray &html, const QString &name)
+{
+	const QRegularExpression expression(
+		QStringLiteral("<meta\\s+name=[\\\"']%1[\\\"']\\s+content=[\\\"']([^\\\"']*)[\\\"']")
+			.arg(QRegularExpression::escape(name)),
+		QRegularExpression::CaseInsensitiveOption);
+	return expression.match(QString::fromUtf8(html)).captured(1).trimmed();
+}
+
+QString GeneratedAssetName(const QFileInfo &info, const QByteArray &html, QString baseName)
+{
+	const QString orientation = HtmlMetaContent(html, QStringLiteral("tempest-orientation"));
+	const bool portrait = orientation.compare(QStringLiteral("portrait"), Qt::CaseInsensitive) == 0 ||
+			      baseName.startsWith(QStringLiteral("portrait-"), Qt::CaseInsensitive) ||
+			      baseName.contains(QStringLiteral("-portrait-"), Qt::CaseInsensitive);
+	const QString orientationLabel = portrait ? QStringLiteral("Portrait") : QStringLiteral("Landscape");
+	const QString themeId = HtmlMetaContent(html, QStringLiteral("tempest-theme"));
+	const QString themeLabel = themeId.isEmpty() || themeId.compare(QStringLiteral("tempest"), Qt::CaseInsensitive) == 0
+					   ? QString()
+					   : TitleCaseAssetWords(themeId);
+	auto qualified = [&orientationLabel, &themeLabel](const QString &label) {
+		return themeLabel.isEmpty() ? QStringLiteral("%1 — %2").arg(label, orientationLabel)
+					    : QStringLiteral("%1 — %2 — %3").arg(label, themeLabel, orientationLabel);
+	};
+
+	const QRegularExpression componentExpression(
+		QStringLiteral("^[a-z0-9-]+--\\d+-(.+)$"), QRegularExpression::CaseInsensitiveOption);
+	const QRegularExpressionMatch componentMatch = componentExpression.match(baseName);
+	if (componentMatch.hasMatch()) {
+		QString component = componentMatch.captured(1).toLower();
+		if (component.startsWith(QStringLiteral("portrait-")))
+			component.remove(0, QStringLiteral("portrait-").size());
+		if (component == QStringLiteral("scanlines"))
+			return qualified(QStringLiteral("Scanline Background"));
+		if (component == QStringLiteral("signal-frame"))
+			return qualified(QStringLiteral("Stream Frame"));
+		if (component == QStringLiteral("reactor-core"))
+			return qualified(QStringLiteral("Reactor Core"));
+		if (component == QStringLiteral("uplink-header"))
+			return qualified(QStringLiteral("Status Header"));
+		if (component == QStringLiteral("title-plate"))
+			return qualified(QStringLiteral("Title Panel"));
+		if (component == QStringLiteral("countdown"))
+			return qualified(QStringLiteral("Countdown Timer"));
+		if (component == QStringLiteral("rotation-message"))
+			return qualified(QStringLiteral("Rotating Message"));
+		if (component == QStringLiteral("spectrum"))
+			return qualified(QStringLiteral("Audio Spectrum"));
+		if (component == QStringLiteral("footer-plate"))
+			return qualified(QStringLiteral("Footer Panel"));
+		if (component == QStringLiteral("orbit-badge"))
+			return qualified(QStringLiteral("Orbit Badge"));
+		if (component == QStringLiteral("telemetry-plate"))
+			return qualified(QStringLiteral("Telemetry Panel"));
+		if (component == QStringLiteral("archive-ticker") || component == QStringLiteral("stream-ticker"))
+			return qualified(QStringLiteral("Stream Ticker"));
+		if (component == QStringLiteral("alert-popup"))
+			return qualified(QStringLiteral("Alert Popup"));
+		if (component == QStringLiteral("signal-rail"))
+			return qualified(QStringLiteral("Signal Meter"));
+		if (component == QStringLiteral("operator-lower-third") ||
+		    component == QStringLiteral("creator-lower-third"))
+			return qualified(QStringLiteral("Creator Lower Third"));
+		if (component == QStringLiteral("radio-player-template") ||
+		    component == QStringLiteral("radio-player") ||
+		    component == QStringLiteral("storm-horizon-player"))
+			return qualified(QStringLiteral("Radio Player"));
+	}
+
+	if (html.contains("id=\"tempest-state\"") || html.contains("id='tempest-state'")) {
+		QString modeName = baseName.toLower();
+		if (!themeId.isEmpty())
+			modeName.remove(QRegularExpression(QStringLiteral("^%1-").arg(QRegularExpression::escape(themeId)),
+							 QRegularExpression::CaseInsensitiveOption));
+		if (modeName.startsWith(QStringLiteral("portrait-")))
+			modeName.remove(0, QStringLiteral("portrait-").size());
+		if (modeName == QStringLiteral("starting-soon"))
+			return qualified(QStringLiteral("Starting Soon"));
+		if (modeName == QStringLiteral("brb"))
+			return qualified(QStringLiteral("Be Right Back"));
+		if (modeName == QStringLiteral("stream-ending"))
+			return qualified(QStringLiteral("Stream Ending"));
+		if (modeName == QStringLiteral("live-hud"))
+			return qualified(QStringLiteral("Live Overlay"));
+		if (modeName == QStringLiteral("starting-screen"))
+			return qualified(QStringLiteral("Starting Screen"));
+	}
+
+	Q_UNUSED(info);
+	return {};
+}
+
 QString FriendlyAssetName(const QFileInfo &info, const QByteArray &html)
 {
-	const QString baseName = info.completeBaseName();
+	QString baseName = info.completeBaseName();
+	const bool staticSuffix = baseName.endsWith(QStringLiteral("-static"), Qt::CaseInsensitive);
+	if (staticSuffix)
+		baseName.chop(QStringLiteral("-static").size());
 	const bool hudAsset = baseName.startsWith(QStringLiteral("hud-"), Qt::CaseInsensitive);
 	const QString hudId = hudAsset ? baseName.mid(4) : QString();
-	if (hudId.compare(QStringLiteral("chat-terminal"), Qt::CaseInsensitive) == 0) {
-		return QStringLiteral("Chat Panel");
-	}
-	if (hudId.compare(QStringLiteral("now-playing"), Qt::CaseInsensitive) == 0) {
-		return QStringLiteral("Now Playing");
-	}
-	if (hudId.compare(QStringLiteral("signal-frame"), Qt::CaseInsensitive) == 0) {
+	if (hudId.compare(QStringLiteral("chat-terminal"), Qt::CaseInsensitive) == 0)
+		return QStringLiteral("Chat HUD");
+	if (hudId.compare(QStringLiteral("now-playing"), Qt::CaseInsensitive) == 0)
+		return QStringLiteral("Now Playing HUD");
+	if (hudId.compare(QStringLiteral("signal-frame"), Qt::CaseInsensitive) == 0)
 		return QStringLiteral("Stream Frame");
-	}
-	if (hudId.compare(QStringLiteral("transmission-plate"), Qt::CaseInsensitive) == 0) {
+	if (hudId.compare(QStringLiteral("transmission-plate"), Qt::CaseInsensitive) == 0)
 		return QStringLiteral("Info Plate");
-	}
-	if (hudId.compare(QStringLiteral("storm-horizon-radio"), Qt::CaseInsensitive) == 0) {
-		return QStringLiteral("Storm Horizon Radio");
-	}
+	if (hudId.compare(QStringLiteral("storm-horizon-radio"), Qt::CaseInsensitive) == 0)
+		return QStringLiteral("Radio Player");
 
 	const bool anonymousHud = hudAsset &&
 				  QRegularExpression(QStringLiteral("^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"),
@@ -214,12 +342,18 @@ QString FriendlyAssetName(const QFileInfo &info, const QByteArray &html)
 		const QRegularExpressionMatch match = stateExpression.match(QString::fromUtf8(html));
 		if (match.hasMatch()) {
 			const QJsonDocument state = QJsonDocument::fromJson(match.captured(1).toUtf8());
+			const QString assetName = state.object().value(QStringLiteral("assetName")).toString().trimmed();
+			if (!assetName.isEmpty())
+				return assetName;
 			const QString primary = state.object().value(QStringLiteral("primary")).toString().trimmed();
-			if (!primary.isEmpty()) {
-				return primary;
-			}
+			if (!primary.isEmpty())
+				return QStringLiteral("%1 — Custom HUD").arg(TitleCaseAssetWords(primary));
 		}
 	}
+
+	const QString generatedName = GeneratedAssetName(info, html, baseName);
+	if (!generatedName.isEmpty())
+		return generatedName;
 
 	QString name = baseName;
 	name.remove(
@@ -227,18 +361,9 @@ QString FriendlyAssetName(const QFileInfo &info, const QByteArray &html)
 	if (hudAsset) {
 		name.remove(0, 4);
 	}
-	name.replace(QRegularExpression(QStringLiteral("[-_]+")), QStringLiteral(" "));
-	QStringList words = name.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-	for (QString &word : words) {
-		const QString lower = word.toLower();
-		if (lower == QStringLiteral("hud") || lower == QStringLiteral("brb") ||
-		    lower == QStringLiteral("obs")) {
-			word = lower.toUpper();
-		} else if (!word.isEmpty()) {
-			word = word.left(1).toUpper() + word.mid(1).toLower();
-		}
-	}
-	QString friendlyName = words.isEmpty() ? info.fileName() : words.join(QLatin1Char(' '));
+	QString friendlyName = TitleCaseAssetWords(name);
+	if (friendlyName.isEmpty())
+		friendlyName = info.fileName();
 	if (hudAsset && !anonymousHud) {
 		friendlyName += QStringLiteral(" HUD");
 	}
@@ -321,10 +446,18 @@ void TempestAssetVault::BuildInterface()
 	rootRow->addWidget(removeRoot);
 	layout->addLayout(rootRow);
 
-	auto *filterRow = new QHBoxLayout();
 	searchField = new QLineEdit(root);
 	searchField->setObjectName(QStringLiteral("tempestVaultSearch"));
 	searchField->setPlaceholderText(QStringLiteral("Search this folder view..."));
+	layout->addWidget(searchField);
+
+	auto *filterRow = new QHBoxLayout();
+	behaviorFilter = new QComboBox(root);
+	behaviorFilter->setAccessibleName(QStringLiteral("Audio behavior filter"));
+	behaviorFilter->addItem(QStringLiteral("ALL VERSIONS"), QString());
+	behaviorFilter->addItem(QStringLiteral("AUDIO REACTIVE"), AudioReactiveBehavior);
+	behaviorFilter->addItem(QStringLiteral("STATIC / NON-AUDIO"), StaticBehavior);
+	behaviorFilter->addItem(QStringLiteral("OTHER ASSETS"), OtherBehavior);
 	bankFilter = new QComboBox(root);
 	bankFilter->setAccessibleName(QStringLiteral("Optional asset tag filter"));
 	bankFilter->addItem(QStringLiteral("ALL TAGS"), QString());
@@ -332,8 +465,9 @@ void TempestAssetVault::BuildInterface()
 		bankFilter->addItem(bank == QStringLiteral("UNASSIGNED") ? QStringLiteral("NO TAG") : bank, bank);
 	}
 	connect(searchField, &QLineEdit::textChanged, this, &TempestAssetVault::RebuildAssetList);
+	connect(behaviorFilter, &QComboBox::currentIndexChanged, this, &TempestAssetVault::RebuildAssetList);
 	connect(bankFilter, &QComboBox::currentIndexChanged, this, &TempestAssetVault::RebuildAssetList);
-	filterRow->addWidget(searchField, 1);
+	filterRow->addWidget(behaviorFilter, 1);
 	filterRow->addWidget(bankFilter);
 	layout->addLayout(filterRow);
 
@@ -350,6 +484,33 @@ void TempestAssetVault::BuildInterface()
 	detailLabel->setObjectName(QStringLiteral("vaultDetails"));
 	detailLabel->setWordWrap(true);
 	layout->addWidget(detailLabel);
+
+	auto *fontRow = new QHBoxLayout();
+	auto *fontLabel = new QLabel(QStringLiteral("FONT"), root);
+	fontLabel->setObjectName(QStringLiteral("vaultSubtitle"));
+	assetFontSelector = new QFontComboBox(root);
+	assetFontSelector->setAccessibleName(QStringLiteral("Selected overlay font"));
+	assetFontSelector->setToolTip(
+		QStringLiteral("Font for this browser overlay. The selection is saved per asset."));
+	assetFontSelector->setCurrentFont(QFont(QStringLiteral("Segoe UI")));
+	fontRow->addWidget(fontLabel);
+	fontRow->addWidget(assetFontSelector, 1);
+	layout->addLayout(fontRow);
+	connect(assetFontSelector, &QFontComboBox::currentFontChanged, this,
+		&TempestAssetVault::ChangeSelectedFont);
+
+	auto *colorRow = new QHBoxLayout();
+	auto *colorLabel = new QLabel(QStringLiteral("STATIC COLOR"), root);
+	colorLabel->setObjectName(QStringLiteral("vaultSubtitle"));
+	staticColorButton = new QPushButton(root);
+	staticColorButton->setAccessibleName(QStringLiteral("Selected static overlay color"));
+	staticColorButton->setToolTip(
+		QStringLiteral("Overall accent, glow, core, and text color for this static browser overlay."));
+	UpdateStaticColorButton(QStringLiteral("#45D9FF"));
+	colorRow->addWidget(colorLabel);
+	colorRow->addWidget(staticColorButton, 1);
+	layout->addLayout(colorRow);
+	connect(staticColorButton, &QPushButton::clicked, this, &TempestAssetVault::ChooseSelectedColor);
 
 	auto *bankRow = new QHBoxLayout();
 	assignBankSelector = new QComboBox(root);
@@ -388,6 +549,8 @@ void TempestAssetVault::BuildInterface()
 	setWidget(root);
 	loadButton->setEnabled(false);
 	queueButton->setEnabled(false);
+	assetFontSelector->setEnabled(false);
+	staticColorButton->setEnabled(false);
 }
 
 void TempestAssetVault::LoadState()
@@ -409,6 +572,26 @@ void TempestAssetVault::LoadState()
 		const QJsonObject object = bankDocument.object();
 		for (auto it = object.begin(); it != object.end(); ++it) {
 			banks.insert(NormalizePath(it.key()), it.value().toString(QStringLiteral("UNASSIGNED")));
+		}
+	}
+	const QJsonDocument fontDocument =
+		QJsonDocument::fromJson(QByteArray(config_get_string(config, ConfigSection, "AssetFonts")));
+	if (fontDocument.isObject()) {
+		const QJsonObject object = fontDocument.object();
+		for (auto it = object.begin(); it != object.end(); ++it) {
+			const QString family = it.value().toString().trimmed();
+			if (!family.isEmpty())
+				assetFonts.insert(NormalizePath(it.key()), family);
+		}
+	}
+	const QJsonDocument colorDocument =
+		QJsonDocument::fromJson(QByteArray(config_get_string(config, ConfigSection, "StaticColors")));
+	if (colorDocument.isObject()) {
+		const QJsonObject object = colorDocument.object();
+		for (auto it = object.begin(); it != object.end(); ++it) {
+			const QString color = it.value().toString().trimmed().toUpper();
+			if (QRegularExpression(QStringLiteral("^#[0-9A-F]{6}$")).match(color).hasMatch())
+				assetColors.insert(NormalizePath(it.key()), color);
 		}
 	}
 	char controlDeckPath[1024];
@@ -451,6 +634,28 @@ void TempestAssetVault::SaveBanks()
 	const QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
 	config_t *config = App()->GetUserConfig();
 	config_set_string(config, ConfigSection, "Banks", json.constData());
+	config_save_safe(config, "tmp", nullptr);
+}
+
+void TempestAssetVault::SaveFonts()
+{
+	QJsonObject object;
+	for (auto it = assetFonts.cbegin(); it != assetFonts.cend(); ++it)
+		object.insert(it.key(), it.value());
+	const QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+	config_t *config = App()->GetUserConfig();
+	config_set_string(config, ConfigSection, "AssetFonts", json.constData());
+	config_save_safe(config, "tmp", nullptr);
+}
+
+void TempestAssetVault::SaveColors()
+{
+	QJsonObject object;
+	for (auto it = assetColors.cbegin(); it != assetColors.cend(); ++it)
+		object.insert(it.key(), it.value());
+	const QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+	config_t *config = App()->GetUserConfig();
+	config_set_string(config, ConfigSection, "StaticColors", json.constData());
 	config_save_safe(config, "tmp", nullptr);
 }
 
@@ -497,6 +702,7 @@ void TempestAssetVault::AddRootFolder()
 	}
 	SaveRoots();
 	searchField->clear();
+	behaviorFilter->setCurrentIndex(0);
 	bankFilter->setCurrentIndex(0);
 	RebuildRootSelector();
 	rootsSelector->setCurrentIndex(rootsSelector->findData(normalized));
@@ -521,6 +727,7 @@ void TempestAssetVault::RemoveRootFolder()
 		}
 	}
 	SaveRoots();
+	behaviorFilter->setCurrentIndex(0);
 	bankFilter->setCurrentIndex(0);
 	RebuildRootSelector();
 	StartScan();
@@ -571,9 +778,13 @@ void TempestAssetVault::ScanBatch()
 			const bool browserAsset = kind == AssetKind::Browser;
 			const bool textAsset = kind == AssetKind::Text;
 			const QByteArray html = browserAsset ? HtmlPreview(path) : QByteArray();
+			const QString behavior = IsStaticHtml(info, html)       ? StaticBehavior
+						 : IsAudioReactiveHtml(info, html) ? AudioReactiveBehavior
+									   : OtherBehavior;
 			QString defaultBank = QStringLiteral("UNASSIGNED");
 			if (roots[scanRootIndex].compare(managedRoot, Qt::CaseInsensitive) == 0) {
-				defaultBank = IsAudioReactiveHtml(info, html) ? QStringLiteral("AUDIO REACTIVE")
+				defaultBank = behavior == AudioReactiveBehavior ? AudioReactiveBehavior
+					      : behavior == StaticBehavior       ? StaticBehavior
 					      : textAsset                     ? QStringLiteral("TEXT")
 					      : kind == AssetKind::Media &&
 							      HasExtension(AudioExtensions, info.suffix())
@@ -581,7 +792,7 @@ void TempestAssetVault::ScanBatch()
 						      : QStringLiteral("OVERLAY");
 			}
 			assets.push_back({path, roots[scanRootIndex], info.fileName(), FriendlyAssetName(info, html),
-					  banks.value(path, defaultBank), info.size()});
+					  banks.value(path, defaultBank), behavior, info.size()});
 		} else {
 			iterator.reset();
 			++scanRootIndex;
@@ -656,9 +867,11 @@ void TempestAssetVault::RebuildAssetList()
 	const QString search = searchField->text().trimmed();
 	const QStringList searchTerms = search.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
 	const QString root = rootsSelector->currentData().toString();
+	const QString behavior = behaviorFilter->currentData().toString();
 	const QString bank = bankFilter->currentData().toString();
 	QSignalBlocker blocker(assetList);
 	assetList->clear();
+	QHash<QString, QVector<int>> groupedAssets;
 	for (int index = 0; index < assets.size(); ++index) {
 		const Asset &asset = assets[index];
 		if (!root.isEmpty() && asset.root.compare(root, Qt::CaseInsensitive) != 0) {
@@ -667,11 +880,14 @@ void TempestAssetVault::RebuildAssetList()
 		if (!bank.isEmpty() && asset.bank != bank) {
 			continue;
 		}
+		if (!behavior.isEmpty() && asset.behavior != behavior) {
+			continue;
+		}
 		const QFileInfo info(asset.path);
 		const QString kindName = KindName(KindForFile(info), info);
-		const QString searchable =
-			QStringLiteral("%1 %2 %3 %4 %5")
-				.arg(asset.name, asset.displayName, asset.path, kindName, asset.bank);
+		QString searchable = QStringLiteral("%1 %2 %3 %4 %5")
+					     .arg(asset.name, asset.displayName, asset.path, kindName, asset.bank);
+		searchable += QLatin1Char(' ') + asset.behavior;
 		const bool matchesSearch = std::all_of(searchTerms.cbegin(), searchTerms.cend(),
 						       [&searchable](const QString &term) {
 							       return searchable.contains(term, Qt::CaseInsensitive);
@@ -679,24 +895,65 @@ void TempestAssetVault::RebuildAssetList()
 		if (!matchesSearch) {
 			continue;
 		}
-		auto *item = new QListWidgetItem(asset.displayName, assetList);
-		item->setData(Qt::UserRole, index);
-		item->setToolTip(QStringLiteral("%1\n%2 // %3\n%4")
-					 .arg(asset.displayName, kindName, asset.bank, QDir::toNativeSeparators(asset.path)));
-		item->setData(Qt::AccessibleDescriptionRole,
-			      QStringLiteral("%1, %2, %3").arg(kindName, asset.bank, FormatBytes(asset.bytes)));
-		if (asset.path == selectedPath) {
-			assetList->setCurrentItem(item);
+		groupedAssets[asset.behavior].push_back(index);
+	}
+
+	const QStringList groupOrder = {AudioReactiveBehavior, StaticBehavior, OtherBehavior};
+	for (const QString &group : groupOrder) {
+		const QVector<int> indices = groupedAssets.value(group);
+		if (indices.isEmpty())
+			continue;
+		auto *header = new QListWidgetItem(QStringLiteral("%1  //  %2").arg(group).arg(indices.size()), assetList);
+		header->setData(Qt::UserRole, -1);
+		header->setFlags(Qt::NoItemFlags);
+		QFont headerFont = header->font();
+		headerFont.setBold(true);
+		header->setFont(headerFont);
+		header->setForeground(group == AudioReactiveBehavior ? QColor(QStringLiteral("#45D9FF"))
+								: group == StaticBehavior
+									  ? QColor(QStringLiteral("#B7C4CE"))
+									  : QColor(QStringLiteral("#748FA4")));
+		for (const int index : indices) {
+			const Asset &asset = assets[index];
+			const QFileInfo info(asset.path);
+			const QString kindName = KindName(KindForFile(info), info);
+			auto *item = new QListWidgetItem(asset.displayName, assetList);
+			item->setText(QStringLiteral("[%1]  %2")
+					      .arg(asset.behavior == AudioReactiveBehavior ? QStringLiteral("AUDIO")
+						   : asset.behavior == StaticBehavior ? QStringLiteral("STATIC")
+									      : kindName,
+						   asset.displayName));
+			item->setData(Qt::UserRole, index);
+			const QString tooltip = QStringLiteral("%1\n%2 // %3\n%4").arg(
+				asset.displayName, kindName, asset.bank, QDir::toNativeSeparators(asset.path));
+			item->setToolTip(QStringLiteral("%1\n%2").arg(asset.behavior, tooltip));
+			item->setData(Qt::AccessibleDescriptionRole,
+				      QStringLiteral("%1, %2, %3, %4")
+					      .arg(asset.behavior, kindName, asset.bank, FormatBytes(asset.bytes)));
+			if (asset.path == selectedPath)
+				assetList->setCurrentItem(item);
 		}
 	}
 	if (assetList->currentRow() < 0 && assetList->count() > 0) {
-		assetList->setCurrentRow(0);
+		for (int row = 0; row < assetList->count(); ++row) {
+			if (assetList->item(row)->data(Qt::UserRole).toInt() >= 0) {
+				assetList->setCurrentRow(row);
+				break;
+			}
+		}
 	}
 	SelectAsset();
 	if (!scanning) {
 		if (assetList->count() > 0) {
-			SetStatus(QStringLiteral("SHOWING %1 OF %2 ASSETS").arg(assetList->count()).arg(assets.size()));
-		} else if (!search.isEmpty() || !bank.isEmpty()) {
+			const int visibleAssets = groupedAssets.value(AudioReactiveBehavior).size() +
+						  groupedAssets.value(StaticBehavior).size() +
+						  groupedAssets.value(OtherBehavior).size();
+			QString summary = QStringLiteral("SHOWING %1 OF %2 ASSETS").arg(visibleAssets).arg(assets.size());
+			summary += QStringLiteral(" // %1 AUDIO // %2 STATIC")
+					   .arg(groupedAssets.value(AudioReactiveBehavior).size())
+					   .arg(groupedAssets.value(StaticBehavior).size());
+			SetStatus(summary);
+		} else if (!search.isEmpty() || !bank.isEmpty() || !behavior.isEmpty()) {
 			detailLabel->setText(QStringLiteral("NO ASSETS MATCH THIS SEARCH OR TAG"));
 			SetStatus(QStringLiteral("NO ASSETS MATCH CURRENT FILTERS"));
 		} else if (!root.isEmpty()) {
@@ -723,6 +980,18 @@ void TempestAssetVault::SelectAsset()
 	loadButton->setEnabled(asset != nullptr);
 	const QFileInfo info(asset ? asset->path : QString());
 	const AssetKind kind = asset ? KindForFile(info) : AssetKind::Text;
+	const bool supportsFont = asset && kind == AssetKind::Browser;
+	assetFontSelector->setEnabled(supportsFont);
+	if (supportsFont) {
+		QSignalBlocker fontBlocker(assetFontSelector);
+		assetFontSelector->setCurrentFont(
+			QFont(assetFonts.value(asset->path, QStringLiteral("Segoe UI"))));
+	}
+	const bool supportsStaticColor = supportsFont && asset->behavior == StaticBehavior;
+	staticColorButton->setEnabled(supportsStaticColor);
+	UpdateStaticColorButton(supportsStaticColor
+				? assetColors.value(asset->path, QStringLiteral("#45D9FF"))
+				: QStringLiteral("#45D9FF"));
 	queueButton->setEnabled(asset && kind == AssetKind::Media);
 	loopOnBus->setEnabled(asset && kind == AssetKind::Media);
 	if (!asset) {
@@ -741,14 +1010,79 @@ void TempestAssetVault::SelectAsset()
 		detailLabel->setToolTip(QString());
 		return;
 	}
-	detailLabel->setText(QStringLiteral("%1\n%2 // %3 // %4")
-				     .arg(asset->displayName, KindName(kind, info), asset->bank, FormatBytes(asset->bytes)));
+	detailLabel->setText(QStringLiteral("%1\n%2\n%3 // %4 // %5")
+				     .arg(asset->displayName, asset->behavior, KindName(kind, info), asset->bank,
+					  FormatBytes(asset->bytes)));
 	detailLabel->setToolTip(QDir::toNativeSeparators(asset->path));
 	const int bankIndex = assignBankSelector->findData(asset->bank);
 	if (bankIndex >= 0) {
 		QSignalBlocker blocker(assignBankSelector);
 		assignBankSelector->setCurrentIndex(bankIndex);
 	}
+}
+
+void TempestAssetVault::ChangeSelectedFont()
+{
+	const Asset *asset = SelectedAsset();
+	if (!asset || KindForFile(QFileInfo(asset->path)) != AssetKind::Browser || !assetFontSelector)
+		return;
+	const QString family = assetFontSelector->currentFont().family().trimmed();
+	if (family.isEmpty())
+		return;
+	assetFonts.insert(asset->path, family);
+	SaveFonts();
+	RefreshExistingBrowserStyle(asset->path);
+	SetStatus(QStringLiteral("FONT SAVED // %1 // %2").arg(asset->displayName.toUpper(), family.toUpper()));
+}
+
+void TempestAssetVault::ChooseSelectedColor()
+{
+	const Asset *asset = SelectedAsset();
+	if (!asset || asset->behavior != StaticBehavior ||
+	    KindForFile(QFileInfo(asset->path)) != AssetKind::Browser || !staticColorButton) {
+		return;
+	}
+	const QColor current(assetColors.value(asset->path, QStringLiteral("#45D9FF")));
+	const QColor chosen = QColorDialog::getColor(current, this, QStringLiteral("Static Element Color"),
+					      QColorDialog::DontUseNativeDialog);
+	if (!chosen.isValid())
+		return;
+	const QString color = chosen.name(QColor::HexRgb).toUpper();
+	assetColors.insert(asset->path, color);
+	SaveColors();
+	UpdateStaticColorButton(color);
+	RefreshExistingBrowserStyle(asset->path);
+	SetStatus(QStringLiteral("STATIC COLOR SAVED // %1 // %2").arg(asset->displayName.toUpper(), color));
+}
+
+void TempestAssetVault::RefreshExistingBrowserStyle(const QString &filePath)
+{
+	const QString sourceName = QStringLiteral("Tempest Vault // %1").arg(QFileInfo(filePath).completeBaseName());
+	OBSSourceAutoRelease source = obs_get_source_by_name(sourceName.toUtf8().constData());
+	if (!source || strcmp(obs_source_get_unversioned_id(source), "browser_source") != 0)
+		return;
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	const QByteArray css = BrowserCssForAsset(filePath).toUtf8();
+	obs_data_set_string(settings, "css", css.constData());
+	obs_source_update(source, settings);
+}
+
+void TempestAssetVault::UpdateStaticColorButton(const QString &color)
+{
+	if (!staticColorButton)
+		return;
+	const QColor swatch(color);
+	const QString normalized = swatch.isValid() ? swatch.name(QColor::HexRgb).toUpper()
+						  : QStringLiteral("#45D9FF");
+	const QColor normalizedColor(normalized);
+	const QString foreground = normalizedColor.lightness() > 145 ? QStringLiteral("#031019")
+								     : QStringLiteral("#F4FBFF");
+	staticColorButton->setText(normalized);
+	staticColorButton->setStyleSheet(
+		QStringLiteral("QPushButton{background:%1;color:%2;border:1px solid %1;}"
+			       "QPushButton:hover{border-color:#ffffff;}"
+			       "QPushButton:disabled{background:#091721;color:#40576a;border-color:#172d3d;}")
+			.arg(normalized, foreground));
 }
 
 void TempestAssetVault::AssignBank()
@@ -938,6 +1272,34 @@ QString TempestAssetVault::EnsureMediaAsset(const QString &filePath)
 	return created ? QStringLiteral("created") : QStringLiteral("updated");
 }
 
+QString TempestAssetVault::BrowserCssForAsset(const QString &filePath) const
+{
+	QString family = assetFonts.value(filePath, QStringLiteral("Segoe UI"));
+	family.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+	family.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+	QString rootVariables = QStringLiteral("--tempest-font:\"%1\"!important;").arg(family);
+	const QColor savedColor(assetColors.value(filePath));
+	if (savedColor.isValid()) {
+		const QString color = savedColor.name(QColor::HexRgb).toUpper();
+		rootVariables += QStringLiteral(
+			"--tempest-static-color:%1;--cyan:var(--tempest-static-color)!important;"
+			"--accent:var(--tempest-static-color)!important;"
+			"--ice:color-mix(in srgb,var(--tempest-static-color) 34%,white)!important;"
+			"--blue:color-mix(in srgb,var(--tempest-static-color) 68%,#06101a)!important;"
+			"--deep:color-mix(in srgb,var(--tempest-static-color) 24%,#02070b)!important;"
+			"--muted:color-mix(in srgb,var(--tempest-static-color) 42%,#7f8b96)!important;"
+			"--panel:color-mix(in srgb,var(--tempest-static-color) 8%,rgba(4,14,23,.9))!important;"
+			"--text-color:color-mix(in srgb,var(--tempest-static-color) 34%,white)!important;"
+			"--lineAccent:var(--tempest-static-color)!important;")
+				.arg(color);
+	}
+	return QStringLiteral(
+		       ":root{%1}body{background-color:rgba(0,0,0,0);overflow:hidden;"
+		       "font-family:var(--tempest-font),Arial,sans-serif!important;}button,input,textarea,select{"
+		       "font-family:var(--tempest-font),Arial,sans-serif!important;}")
+		.arg(rootVariables);
+}
+
 QString TempestAssetVault::EnsureBrowserAsset(const QString &filePath)
 {
 	if (!main) {
@@ -1030,7 +1392,8 @@ QString TempestAssetVault::EnsureBrowserAsset(const QString &filePath)
 	// the OBS mixer.  This makes them available to Audio Reactor and keeps their
 	// volume/mute state under Broadcast control.
 	obs_data_set_bool(settings, "reroute_audio", containsAudio);
-	obs_data_set_string(settings, "css", "body { background-color: rgba(0, 0, 0, 0); overflow: hidden; }");
+	const QByteArray browserCss = BrowserCssForAsset(filePath).toUtf8();
+	obs_data_set_string(settings, "css", browserCss.constData());
 	if (source) {
 		if (strcmp(obs_source_get_unversioned_id(source), "browser_source") != 0) {
 			SetStatus(QStringLiteral("BROWSER ELEMENT NAME IS USED BY ANOTHER SOURCE TYPE"), true);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OBSDock.hpp"
+#include "TempestVisualProfile.hpp"
 
 #include <obs.h>
 #include <QJsonObject>
@@ -8,6 +9,7 @@
 
 class QComboBox;
 class QFileSystemWatcher;
+class QFontComboBox;
 class QLabel;
 class QLineEdit;
 class QPushButton;
@@ -31,6 +33,9 @@ private slots:
 	void ResetCountdown();
 	void UpdateCountdownPreview();
 	void CreateOrUpdateSource();
+	void CreateOrUpdateStartingScreen();
+	void CreateOrUpdateCountdownTimer();
+	void ChooseTextColor();
 	void ComposeRotationMessage();
 	void OpenRotationLibrary();
 	void OpenMessageVariables();
@@ -38,6 +43,7 @@ private slots:
 	void NewContentProfile();
 	void DuplicateContentProfile();
 	void OpenContentProfileFolder();
+	void OpenVisualProfileFolder();
 
 private:
 	void BuildInterface();
@@ -54,6 +60,8 @@ private:
 	bool WriteProfileDocument(const QString &profileId, const QJsonObject &document);
 	bool LoadContentProfile(const QString &profileId);
 	void RefreshContentProfiles(const QString &selectProfile = QString());
+	void RefreshVisualProfiles(const QString &selectProfile = QString());
+	TempestVisualProfiles::Profile VisualProfile(const QString &id = QString()) const;
 	void WatchContentProfileFiles();
 	QString ProfileFilePath(const QString &profileId) const;
 	QString ProfileMessagePath(const QString &profileId) const;
@@ -67,22 +75,35 @@ private:
 	void RefreshMessagePlaylists(const QString &selectPlaylist = QString());
 	void RefreshRotationLibrarySummary();
 	void UpdateOverlayPath();
-	QString BuildOverlayStateJson(const QString &modeId = QString(), bool vaultElement = false) const;
-	QString BuildOverlayHtml(const QString &modeId = QString()) const;
-	QString BuildPortraitOverlayHtml(const QString &modeId = QString()) const;
-	QString BuildVaultElementHtml(const QString &elementId, int width, int height) const;
+	QString BuildOverlayStateJson(const QString &modeId = QString(), bool vaultElement = false,
+				      bool audioReactive = true, const QString &visualTheme = QString()) const;
+	QString BuildOverlayHtml(const QString &modeId = QString(), bool audioReactive = true,
+				 bool includeCountdown = true, const QString &visualTheme = QString()) const;
+	QString BuildPortraitOverlayHtml(const QString &modeId = QString(), bool audioReactive = true,
+					 bool includeCountdown = true, const QString &visualTheme = QString()) const;
+	QString BuildVaultElementHtml(const QString &elementId, int width, int height, bool audioReactive = true,
+				      const QString &visualTheme = QString()) const;
 	bool RenderVaultElements();
 	QString CurrentModeId() const;
 	QString CurrentModeLabel() const;
+	QString CurrentVisualTheme() const;
 	QString CurrentSourceName() const;
 	void RefreshExistingSource();
 	void ApplySourceSettings(obs_source_t *source);
+	bool CreateOrUpdateBrowserSource(const QString &sourceName, const QString &path, int width, int height,
+					 bool centerInScene);
+	QString StyledVariantPath(const QString &basePath, bool audioReactive) const;
+	bool SelectedQuickAddIsReactive() const;
+	void UpdateTextColorButton();
 	void SetStatus(const QString &message, bool isError = false);
 
 	QComboBox *contentProfile = nullptr;
 	QComboBox *overlayMode = nullptr;
+	QComboBox *overlayTheme = nullptr;
 	QLineEdit *streamTitle = nullptr;
 	QLineEdit *statusLine = nullptr;
+	QFontComboBox *overlayFont = nullptr;
+	QPushButton *textColorButton = nullptr;
 	QPushButton *rotationLibraryButton = nullptr;
 	QPushButton *composeMessageButton = nullptr;
 	QPushButton *messageVariablesButton = nullptr;
@@ -96,9 +117,13 @@ private:
 	QPushButton *startCountdownButton = nullptr;
 	QPushButton *resetCountdownButton = nullptr;
 	QPushButton *createSourceButton = nullptr;
+	QComboBox *quickAddStyle = nullptr;
+	QPushButton *createStartingScreenButton = nullptr;
+	QPushButton *createCountdownTimerButton = nullptr;
 	QPushButton *newProfileButton = nullptr;
 	QPushButton *duplicateProfileButton = nullptr;
 	QPushButton *openProfileFolderButton = nullptr;
+	QPushButton *openVisualProfileFolderButton = nullptr;
 	QFileSystemWatcher *rotationLibraryWatcher = nullptr;
 	QTimer *renderDebounce = nullptr;
 	QTimer *clockTimer = nullptr;
@@ -112,7 +137,9 @@ private:
 	QString messageVariablesPath;
 	QString activeProfileId;
 	QJsonObject activeProfileDocument;
+	QVector<TempestVisualProfiles::Profile> visualProfiles;
 	QString activeModeId;
+	QString textColor = QStringLiteral("#BDF6FF");
 	qint64 countdownEndMs = 0;
 	bool countdownRunning = false;
 	bool loadingProfile = false;

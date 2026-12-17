@@ -16,6 +16,7 @@ class QCheckBox;
 class QComboBox;
 class QDirIterator;
 class QFileSystemWatcher;
+class QFontComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -40,6 +41,8 @@ private slots:
 	void RebuildAssetList();
 	void SelectAsset();
 	void AssignBank();
+	void ChangeSelectedFont();
+	void ChooseSelectedColor();
 	void LoadSelectedAsset();
 	void AddSelectedToSequence();
 	void OpenSelectedFolder();
@@ -52,6 +55,7 @@ private:
 		QString name;
 		QString displayName;
 		QString bank;
+		QString behavior;
 		qint64 bytes = 0;
 	};
 
@@ -59,6 +63,8 @@ private:
 	void LoadState();
 	void SaveRoots();
 	void SaveBanks();
+	void SaveFonts();
+	void SaveColors();
 	void RebuildRootSelector();
 	void RefreshWatchPaths();
 	const Asset *SelectedAsset() const;
@@ -66,6 +72,9 @@ private:
 	QString EnsureImageAsset(const QString &filePath);
 	QString EnsureMediaAsset(const QString &filePath);
 	QString EnsureBrowserAsset(const QString &filePath);
+	QString BrowserCssForAsset(const QString &filePath) const;
+	void RefreshExistingBrowserStyle(const QString &filePath);
+	void UpdateStaticColorButton(const QString &color);
 	void SetStatus(const QString &message, bool error = false);
 	static QString NormalizePath(const QString &path);
 	static QString FormatBytes(qint64 bytes);
@@ -75,11 +84,14 @@ private:
 	QPointer<TempestMediaBay> mediaBay;
 	QPointer<QComboBox> rootsSelector;
 	QPointer<QLineEdit> searchField;
+	QPointer<QComboBox> behaviorFilter;
 	QPointer<QComboBox> bankFilter;
 	QPointer<QListWidget> assetList;
 	QPointer<QLabel> detailLabel;
 	QPointer<QLabel> statusLabel;
 	QPointer<QComboBox> assignBankSelector;
+	QPointer<QFontComboBox> assetFontSelector;
+	QPointer<QPushButton> staticColorButton;
 	QPointer<QCheckBox> loopOnBus;
 	QPointer<QPushButton> loadButton;
 	QPointer<QPushButton> queueButton;
@@ -89,6 +101,8 @@ private:
 	QStringList roots;
 	QString managedRoot;
 	QHash<QString, QString> banks;
+	QHash<QString, QString> assetFonts;
+	QHash<QString, QString> assetColors;
 	QSet<QString> scannedPaths;
 	QVector<Asset> assets;
 	std::unique_ptr<QDirIterator> iterator;

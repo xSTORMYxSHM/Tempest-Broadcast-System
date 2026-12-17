@@ -23,4 +23,5 @@ target_sources(
     docks/TempestAssetVault.hpp
     docks/TempestHUDComposer.cpp
     docks/TempestHUDComposer.hpp
+    docks/TempestVisualProfile.hpp
 )

@@ -7,13 +7,16 @@
 #include <obs.hpp>
 
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QHideEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFormLayout>
+#include <QFontComboBox>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -221,7 +224,7 @@ private:
 
 namespace {
 constexpr char ConfigSection[] = "TempestHUDComposer";
-constexpr int HudSchemaVersion = 6;
+constexpr int HudSchemaVersion = 8;
 
 QString NormalizeRadioBrowserUrl(const QString &browserUrl)
 {
@@ -268,26 +271,54 @@ QString CssContent(QString value)
 }
 
 QString RemoteChatCss(const QString &browserUrl, const QString &primary, const QString &secondary,
-		      const QString &accent)
+		      const QString &accent, const QString &fontFamily, const QString &textColor,
+		      const TempestVisualProfiles::Profile &profile)
 {
 	const QUrl url(browserUrl);
 	const bool twitch = url.host().endsWith(QStringLiteral("twitch.tv"), Qt::CaseInsensitive);
 	const bool botrix = url.host().endsWith(QStringLiteral("botrix.live"), Qt::CaseInsensitive);
+	const bool profiled = profile.id != QStringLiteral("tempest");
+	const QString shellAccent = profiled ? profile.accent : accent;
+	const QString shellText = profiled ? profile.highlight : textColor;
+	const QString panel = profiled ? profile.panel : QStringLiteral("#040E17");
+	const QString secondaryAccent = profiled ? profile.highlight : accent;
 	QString css =
 		QStringLiteral(R"TEMPESTCSS(
 html,body{background:transparent!important;margin:0!important;overflow:hidden!important}
-body{box-sizing:border-box!important;border:1px solid %1!important;box-shadow:inset 0 0 22px color-mix(in srgb,%1 34%,transparent),0 0 12px color-mix(in srgb,%1 28%,transparent)!important;padding:76px 12px 34px!important}
-body:before{content:"%2\A %3";white-space:pre;box-sizing:border-box;position:fixed;z-index:2147483647;left:0;right:0;top:0;height:68px;padding:14px 18px;color:%1;background:linear-gradient(110deg,rgba(4,14,23,.97),rgba(5,28,44,.92));border-bottom:1px solid color-mix(in srgb,%1 52%,transparent);font:700 16px/1.35 "Segoe UI",Arial,sans-serif;letter-spacing:.16em;pointer-events:none;text-shadow:0 0 12px %1}
-body:after{content:"RELAY ONLINE // TEMPEST CHANNEL";box-sizing:border-box;position:fixed;z-index:2147483647;left:0;right:0;bottom:0;height:28px;padding:7px 14px;color:%1;background:rgba(4,14,23,.96);border-top:1px solid color-mix(in srgb,%1 38%,transparent);font:700 9px/1 "Segoe UI",Arial,sans-serif;letter-spacing:.18em;pointer-events:none}
+body{box-sizing:border-box!important;border:1px solid %1!important;border-left:3px solid %1!important;box-shadow:inset 0 0 34px color-mix(in srgb,%1 24%,transparent),0 0 14px color-mix(in srgb,%1 30%,transparent)!important;padding:82px 10px 36px!important;font-family:"%4",Arial,sans-serif!important;color:%5!important;background:linear-gradient(145deg,%6,color-mix(in srgb,%1 7%,transparent))!important}
+body:before{content:"%2\A %3";white-space:pre;box-sizing:border-box;position:fixed;z-index:2147483647;left:0;right:0;top:0;height:72px;padding:14px 18px;color:%5;background:linear-gradient(110deg,%6,color-mix(in srgb,%1 18%,%6));border-bottom:2px solid %1;font:800 15px/1.45 "%4",Arial,sans-serif;letter-spacing:.16em;pointer-events:none;text-shadow:0 0 12px %1;clip-path:polygon(0 0,100% 0,100% 78%,94% 100%,0 100%)}
+body:after{content:"%7";box-sizing:border-box;position:fixed;z-index:2147483647;left:0;right:0;bottom:0;height:30px;padding:8px 14px;color:%8;background:%6;border-top:1px solid color-mix(in srgb,%1 52%,transparent);font:800 9px/1 "%4",Arial,sans-serif;letter-spacing:.18em;pointer-events:none;text-shadow:0 0 10px color-mix(in srgb,%8 68%,transparent)}
 )TEMPESTCSS")
-			.arg(accent, CssContent(primary.isEmpty() ? QStringLiteral("CHANNEL RELAY") : primary),
-			     CssContent(secondary.isEmpty() ? QStringLiteral("TWITCH CHAT // ONLINE") : secondary));
+			.arg(shellAccent, CssContent(primary.isEmpty() ? QStringLiteral("CHANNEL RELAY") : primary),
+			     CssContent(secondary.isEmpty() ? QStringLiteral("TWITCH CHAT // ONLINE") : secondary),
+			     CssContent(fontFamily.isEmpty() ? QStringLiteral("Segoe UI") : fontFamily), shellText, panel,
+			     CssContent(profile.chatFooter),
+			     secondaryAccent);
+	if (profile.motif == QStringLiteral("frost")) {
+		css += QStringLiteral("body{clip-path:polygon(0 2%,3% 0,97% 0,100% 2%,100% 98%,97% 100%,3% 100%,0 98%)!important}body:before{background:linear-gradient(120deg,%1,%2)!important}")
+			       .arg(profile.panel, profile.secondary);
+	} else if (profile.motif == QStringLiteral("bloom")) {
+		css += QStringLiteral("body{border-radius:22px 6px 22px 6px!important}body:before{border-radius:20px 4px 18px 4px;background:linear-gradient(110deg,%1,color-mix(in srgb,%2 22%,%1))!important}")
+			       .arg(profile.panel, profile.secondary);
+	} else if (profile.motif == QStringLiteral("solar")) {
+		css += QStringLiteral("body{clip-path:polygon(0 0,92% 0,100% 8%,100% 100%,8% 100%,0 92%)!important}body:before{background:linear-gradient(105deg,%1,color-mix(in srgb,%2 28%,%1))!important}")
+			       .arg(profile.panel, profile.secondary);
+	}
 	if (twitch) {
 		css += QStringLiteral(R"TEMPESTCSS(
-.stream-chat-header,.chat-input{display:none!important}
-.chat-shell,.chat-room,.chat-room__content,.chat-scrollable-area__message-container{background:transparent!important}
-.chat-shell{height:100%!important}
-)TEMPESTCSS");
+.stream-chat-header,.chat-input,.community-highlight-stack__card,.chat-room__header,.channel-leaderboard{display:none!important}
+.tw-root--theme-dark,.tw-root--theme-light,.chat-shell,.chat-room,.chat-room__content,.chat-scrollable-area__message-container,.simplebar-content,.simplebar-content-wrapper{background:transparent!important}
+.chat-shell,.chat-room{height:100%!important;min-height:0!important}.chat-room__content{height:100%!important}
+.chat-scrollable-area__message-container{box-sizing:border-box!important;padding:4px 4px 10px!important}
+.chat-line__message,[data-a-target="chat-line-message"],.user-notice-line,.channel-points-reward-line,.announcement-line{box-sizing:border-box!important;margin:0 0 7px!important;padding:9px 10px!important;border:1px solid color-mix(in srgb,%1 22%,transparent)!important;border-left:2px solid color-mix(in srgb,%1 72%,transparent)!important;border-radius:0!important;background:linear-gradient(100deg,color-mix(in srgb,%1 8%,rgba(7,4,12,.78)),rgba(7,4,12,.45))!important;color:%2!important;font-family:"%3",Arial,sans-serif!important;font-size:13px!important;line-height:1.42!important;box-shadow:inset 0 0 12px color-mix(in srgb,%1 5%,transparent)!important}
+.chat-line__message:nth-child(even),[data-a-target="chat-line-message"]:nth-child(even){border-left-color:%4!important;background:linear-gradient(100deg,color-mix(in srgb,%4 7%,rgba(7,4,12,.78)),rgba(7,4,12,.45))!important}
+.chat-author__display-name,.chat-author__intl-login,[data-a-target="chat-message-username"]{font-weight:800!important;letter-spacing:.02em!important;text-shadow:0 0 9px color-mix(in srgb,currentColor 58%,transparent)!important}
+.text-fragment,.chat-line__message-body,.user-notice-line *{color:%2}.link-fragment,.chat-link{color:%4!important;text-decoration:none!important}.chat-badge{width:18px!important;height:18px!important;margin-right:4px!important}.chat-image,.chat-line__message--emote{max-height:28px!important;vertical-align:middle!important}
+.simplebar-scrollbar:before{background:%1!important;border-radius:0!important}.simplebar-track.simplebar-vertical{width:5px!important;background:color-mix(in srgb,%1 8%,transparent)!important}
+)TEMPESTCSS")
+			       .arg(shellAccent, shellText,
+				    CssContent(fontFamily.isEmpty() ? QStringLiteral("Segoe UI") : fontFamily),
+				    secondaryAccent);
 	}
 	if (botrix) {
 		css += QStringLiteral(R"TEMPESTCSS(
@@ -327,13 +358,33 @@ TempestHUDComposer::TempestHUDComposer(OBSBasic *main, QWidget *parent) : OBSDoc
 	setObjectName(QStringLiteral("tempestHUDComposer"));
 	setWindowTitle(QStringLiteral("Overlay Designer"));
 	setMinimumWidth(390);
+	visualProfiles = TempestVisualProfiles::BuiltIns();
 	BuildInterface();
 	EnableContentScaling(objectName());
 	EnsureOutputDirectory();
+	RefreshVisualProfiles();
 	if (reactionPreview && !outputDirectory.isEmpty())
 		reactionPreview->SetTelemetryPath(QDir(outputDirectory).filePath(QStringLiteral("telemetry.json")));
 	LoadElements();
 	RebuildElementList();
+	visualProfileWatcher = new QFileSystemWatcher(this);
+	auto scheduleProfileReload = [this](const QString &) {
+		QTimer::singleShot(150, this, [this]() {
+			const QString selected = themeSelector ? themeSelector->currentData().toString() : QString();
+			RefreshVisualProfiles(selected);
+			for (const Element &element : elements) {
+				RenderElement(element);
+				OBSSourceAutoRelease source = obs_get_source_by_name(element.sourceName.toUtf8().constData());
+				if (source && strcmp(obs_source_get_unversioned_id(source), "browser_source") == 0)
+					ApplySourceSettings(source, element);
+			}
+			RebuildElementList();
+			WatchVisualProfiles();
+		});
+	};
+	connect(visualProfileWatcher, &QFileSystemWatcher::fileChanged, this, scheduleProfileReload);
+	connect(visualProfileWatcher, &QFileSystemWatcher::directoryChanged, this, scheduleProfileReload);
+	WatchVisualProfiles();
 	for (const Element &element : elements) {
 		RenderElement(element);
 		OBSSourceAutoRelease source = obs_get_source_by_name(element.sourceName.toUtf8().constData());
@@ -402,6 +453,11 @@ void TempestHUDComposer::BuildInterface()
 	typeSelector->addItem(QStringLiteral("INFO PLATE"), QStringLiteral("plate"));
 	typeSelector->addItem(QStringLiteral("NOW PLAYING"), QStringLiteral("media"));
 	typeSelector->addItem(QStringLiteral("TEXT PANEL"), QStringLiteral("lore"));
+	themeSelector = new QComboBox(root);
+	for (const TempestVisualProfiles::Profile &profile : visualProfiles)
+		themeSelector->addItem(QStringLiteral("%1  ·  %2").arg(profile.category, profile.name), profile.id);
+	themeSelector->setToolTip(QStringLiteral(
+		"Applies the same visual language to local elements and remote Twitch chat."));
 	primaryField = new QLineEdit(root);
 	secondaryField = new QLineEdit(root);
 	browserUrlField = new QLineEdit(root);
@@ -409,6 +465,19 @@ void TempestHUDComposer::BuildInterface()
 		"Chat Panel: paste a BotRix overlay URL or Twitch chat URL. Radio Player: paste an AzuraCast public-player, embed, or stream URL. Broadcast uses it to find the station API and renders the player in Tempest style."));
 	accentField = new QLineEdit(root);
 	accentField->setPlaceholderText(QStringLiteral("#45d9ff"));
+	fontSelector = new QFontComboBox(root);
+	fontSelector->setCurrentFont(QFont(QStringLiteral("Segoe UI")));
+	textColorField = new QLineEdit(root);
+	textColorField->setPlaceholderText(QStringLiteral("#D8FBFF"));
+	textColorButton = new QPushButton(QStringLiteral("CHOOSE"), root);
+	auto *textColorRow = new QWidget(root);
+	auto *textColorLayout = new QHBoxLayout(textColorRow);
+	textColorLayout->setContentsMargins(0, 0, 0, 0);
+	textColorLayout->setSpacing(6);
+	textColorLayout->addWidget(textColorField, 1);
+	textColorLayout->addWidget(textColorButton);
+	audioReactiveToggle = new QCheckBox(QStringLiteral("Respond to Audio Reactor"), root);
+	audioReactiveToggle->setChecked(true);
 	reactionSelector = new QComboBox(root);
 	reactionSelector->addItem(QStringLiteral("AUDIO PULSE"), QStringLiteral("signal"));
 	reactionSelector->addItem(QStringLiteral("GLOW ONLY"), QStringLiteral("glow"));
@@ -446,10 +515,14 @@ void TempestHUDComposer::BuildInterface()
 	idleField->setAccessibleName(QStringLiteral("Reaction idle energy"));
 	form->addRow(QStringLiteral("Element name"), nameField);
 	form->addRow(QStringLiteral("Element type"), typeSelector);
+	form->addRow(QStringLiteral("Visual profile"), themeSelector);
 	form->addRow(QStringLiteral("Primary text"), primaryField);
 	form->addRow(QStringLiteral("Secondary text"), secondaryField);
 	form->addRow(QStringLiteral("Browser URL"), browserUrlField);
 	form->addRow(QStringLiteral("Accent color"), accentField);
+	form->addRow(QStringLiteral("Text font"), fontSelector);
+	form->addRow(QStringLiteral("Text color"), textColorRow);
+	form->addRow(QStringLiteral("Audio reactive"), audioReactiveToggle);
 	form->addRow(QStringLiteral("Reaction"), reactionSelector);
 	form->addRow(QStringLiteral("Audio input"), signalSelector);
 	form->addRow(QStringLiteral("Intensity"), strengthField);
@@ -468,6 +541,16 @@ void TempestHUDComposer::BuildInterface()
 	connect(idleField, &QDoubleSpinBox::valueChanged, this, &TempestHUDComposer::UpdateReactionPreview);
 	connect(accentField, &QLineEdit::textChanged, this, &TempestHUDComposer::UpdateReactionPreview);
 	connect(primaryField, &QLineEdit::textChanged, this, &TempestHUDComposer::UpdateReactionPreview);
+	connect(textColorButton, &QPushButton::clicked, this, &TempestHUDComposer::ChooseTextColor);
+	connect(audioReactiveToggle, &QCheckBox::toggled, this, [this](bool enabled) {
+		reactionSelector->setEnabled(enabled);
+		signalSelector->setEnabled(enabled);
+		strengthField->setEnabled(enabled);
+		thresholdField->setEnabled(enabled);
+		attackField->setEnabled(enabled);
+		decayField->setEnabled(enabled);
+		idleField->setEnabled(enabled);
+	});
 
 	auto *protocolLabel = new QLabel(QStringLiteral("VISIBLE IN STREAM STATE"), root);
 	protocolLabel->setObjectName(QStringLiteral("hudSubtitle"));
@@ -505,6 +588,43 @@ void TempestHUDComposer::BuildInterface()
 	statusLabel->setWordWrap(true);
 	layout->addWidget(statusLabel);
 	setWidget(root);
+}
+
+void TempestHUDComposer::RefreshVisualProfiles(const QString &selectedId)
+{
+	const QString selected = selectedId.isEmpty() && themeSelector ? themeSelector->currentData().toString()
+								   : selectedId;
+	visualProfiles = TempestVisualProfiles::Load(outputDirectory);
+	if (!themeSelector)
+		return;
+	QSignalBlocker blocker(themeSelector);
+	themeSelector->clear();
+	for (const TempestVisualProfiles::Profile &profile : visualProfiles)
+		themeSelector->addItem(QStringLiteral("%1  ·  %2").arg(profile.category, profile.name), profile.id);
+	const int index = themeSelector->findData(selected);
+	themeSelector->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+TempestVisualProfiles::Profile TempestHUDComposer::VisualProfile(const QString &id) const
+{
+	return TempestVisualProfiles::Find(visualProfiles, id);
+}
+
+void TempestHUDComposer::WatchVisualProfiles()
+{
+	if (!visualProfileWatcher || outputDirectory.isEmpty())
+		return;
+	const QStringList files = visualProfileWatcher->files();
+	if (!files.isEmpty())
+		visualProfileWatcher->removePaths(files);
+	const QStringList directories = visualProfileWatcher->directories();
+	if (!directories.isEmpty())
+		visualProfileWatcher->removePaths(directories);
+	const QDir directory(TempestVisualProfiles::Directory(outputDirectory));
+	if (directory.exists())
+		visualProfileWatcher->addPath(directory.absolutePath());
+	for (const QString &filename : directory.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name))
+		visualProfileWatcher->addPath(directory.filePath(filename));
 }
 
 void TempestHUDComposer::SeedStarterElements()
@@ -590,6 +710,7 @@ void TempestHUDComposer::LoadElements()
 			element.primary = object.value(QStringLiteral("primary")).toString();
 			element.secondary = object.value(QStringLiteral("secondary")).toString();
 			element.browserUrl = object.value(QStringLiteral("browserUrl")).toString();
+			element.theme = object.value(QStringLiteral("theme")).toString(QStringLiteral("tempest"));
 			if (element.type == QStringLiteral("radio")) {
 				const QString normalizedUrl = NormalizeRadioBrowserUrl(element.browserUrl);
 				if (normalizedUrl != element.browserUrl)
@@ -597,6 +718,11 @@ void TempestHUDComposer::LoadElements()
 				element.browserUrl = normalizedUrl;
 			}
 			element.accent = object.value(QStringLiteral("accent")).toString(QStringLiteral("#45d9ff"));
+			element.textColor =
+				object.value(QStringLiteral("textColor")).toString(QStringLiteral("#D8FBFF"));
+			element.fontFamily =
+				object.value(QStringLiteral("fontFamily")).toString(QStringLiteral("Segoe UI"));
+			element.audioReactive = object.value(QStringLiteral("audioReactive")).toBool(true);
 			element.reaction = object.value(QStringLiteral("reaction")).toString(QStringLiteral("signal"));
 			if (object.contains(QStringLiteral("signal"))) {
 				element.signal =
@@ -667,7 +793,11 @@ void TempestHUDComposer::SaveElements()
 		object.insert(QStringLiteral("primary"), element.primary);
 		object.insert(QStringLiteral("secondary"), element.secondary);
 		object.insert(QStringLiteral("browserUrl"), element.browserUrl);
+		object.insert(QStringLiteral("theme"), element.theme);
 		object.insert(QStringLiteral("accent"), element.accent);
+		object.insert(QStringLiteral("textColor"), element.textColor);
+		object.insert(QStringLiteral("fontFamily"), element.fontFamily);
+		object.insert(QStringLiteral("audioReactive"), element.audioReactive);
 		object.insert(QStringLiteral("reaction"), element.reaction);
 		object.insert(QStringLiteral("signal"), element.signal);
 		object.insert(QStringLiteral("strength"), element.strength);
@@ -699,7 +829,11 @@ void TempestHUDComposer::RebuildElementList(const QString &selectedId)
 	for (int index = 0; index < elements.size(); ++index) {
 		const Element &element = elements[index];
 		auto *item = new QListWidgetItem(
-			QStringLiteral("%1 // %2\n%3").arg(TypeLabel(element.type), element.name, element.sourceName),
+			QStringLiteral("%1 // %2 // %3 // %4\n%5")
+				.arg(TypeLabel(element.type), element.name,
+				     VisualProfile(element.theme).name,
+				     element.audioReactive ? QStringLiteral("AUDIO REACTIVE") : QStringLiteral("STATIC"),
+				     element.sourceName),
 			elementList);
 		item->setData(Qt::UserRole, index);
 		if (element.id == wanted)
@@ -740,10 +874,14 @@ void TempestHUDComposer::LoadEditor(const Element &element)
 {
 	nameField->setText(element.name);
 	typeSelector->setCurrentIndex(std::max(0, typeSelector->findData(element.type)));
+	themeSelector->setCurrentIndex(std::max(0, themeSelector->findData(element.theme)));
 	primaryField->setText(element.primary);
 	secondaryField->setText(element.secondary);
 	browserUrlField->setText(element.browserUrl);
 	accentField->setText(element.accent);
+	textColorField->setText(element.textColor);
+	fontSelector->setCurrentFont(QFont(element.fontFamily));
+	audioReactiveToggle->setChecked(element.audioReactive);
 	reactionSelector->setCurrentIndex(std::max(0, reactionSelector->findData(element.reaction)));
 	signalSelector->setCurrentIndex(std::max(0, signalSelector->findData(element.signal)));
 	strengthField->setValue(element.strength);
@@ -755,6 +893,13 @@ void TempestHUDComposer::LoadEditor(const Element &element)
 	liveVisible->setChecked(element.live);
 	brbVisible->setChecked(element.brb);
 	endingVisible->setChecked(element.ending);
+	reactionSelector->setEnabled(element.audioReactive);
+	signalSelector->setEnabled(element.audioReactive);
+	strengthField->setEnabled(element.audioReactive);
+	thresholdField->setEnabled(element.audioReactive);
+	attackField->setEnabled(element.audioReactive);
+	decayField->setEnabled(element.audioReactive);
+	idleField->setEnabled(element.audioReactive);
 	UpdateBrowserUrlAvailability();
 	UpdateReactionPreview();
 }
@@ -776,6 +921,16 @@ void TempestHUDComposer::TestReaction()
 	UpdateReactionPreview();
 	if (reactionPreview)
 		reactionPreview->TriggerTest();
+}
+
+void TempestHUDComposer::ChooseTextColor()
+{
+	const QColor current(textColorField ? textColorField->text().trimmed() : QStringLiteral("#D8FBFF"));
+	const QColor chosen = QColorDialog::getColor(current.isValid() ? current : QColor(QStringLiteral("#D8FBFF")),
+						     this, QStringLiteral("HUD Text Color"),
+						     QColorDialog::DontUseNativeDialog);
+	if (chosen.isValid() && textColorField)
+		textColorField->setText(chosen.name(QColor::HexRgb).toUpper());
 }
 
 void TempestHUDComposer::UpdateBrowserUrlAvailability()
@@ -805,6 +960,11 @@ bool TempestHUDComposer::StoreEditor(Element &element)
 	const QString accent = accentField->text().trimmed();
 	if (!QRegularExpression(QStringLiteral("^#[0-9A-Fa-f]{6}$")).match(accent).hasMatch()) {
 		SetStatus(QStringLiteral("ACCENT MUST USE #RRGGBB FORMAT"), true);
+		return false;
+	}
+	const QString selectedTextColor = textColorField->text().trimmed();
+	if (!QRegularExpression(QStringLiteral("^#[0-9A-Fa-f]{6}$")).match(selectedTextColor).hasMatch()) {
+		SetStatus(QStringLiteral("TEXT COLOR MUST USE #RRGGBB FORMAT"), true);
 		return false;
 	}
 	const QString type = typeSelector->currentData().toString();
@@ -843,7 +1003,11 @@ bool TempestHUDComposer::StoreEditor(Element &element)
 	element.primary = primaryField->text().trimmed();
 	element.secondary = secondaryField->text().trimmed();
 	element.browserUrl = browserUrl;
+	element.theme = themeSelector->currentData().toString();
 	element.accent = accent.toUpper();
+	element.textColor = selectedTextColor.toUpper();
+	element.fontFamily = fontSelector->currentFont().family();
+	element.audioReactive = audioReactiveToggle->isChecked();
 	element.reaction = reactionSelector->currentData().toString();
 	element.signal = signalSelector->currentData().toString();
 	element.strength = strengthField->value();
@@ -914,32 +1078,43 @@ bool TempestHUDComposer::EnsureOutputDirectory()
 	return true;
 }
 
-QString TempestHUDComposer::ElementPath(const Element &element) const
+QString TempestHUDComposer::ElementPath(const Element &element, bool audioReactive) const
 {
-	return QDir(outputDirectory).filePath(QStringLiteral("hud-%1.html").arg(SafeFileId(element.id)));
+	return QDir(outputDirectory)
+		.filePath(QStringLiteral("hud-%1%2.html")
+				  .arg(SafeFileId(element.id), audioReactive ? QString() : QStringLiteral("-static")));
 }
 
 bool TempestHUDComposer::RenderElement(const Element &element)
 {
 	if (!EnsureOutputDirectory())
 		return false;
-	QSaveFile file(ElementPath(element));
-	if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-		SetStatus(QStringLiteral("HUD RENDER FAILED // %1").arg(file.errorString()), true);
+	auto renderVariant = [this, &element](bool audioReactive) {
+		Element variant = element;
+		variant.audioReactive = audioReactive;
+		QSaveFile file(ElementPath(element, audioReactive));
+		if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+			SetStatus(QStringLiteral("HUD RENDER FAILED // %1").arg(file.errorString()), true);
+			return false;
+		}
+		const QByteArray html = BuildElementHtml(variant).toUtf8();
+		if (file.write(html) != html.size() || !file.commit()) {
+			SetStatus(QStringLiteral("HUD SAVE FAILED // %1").arg(file.errorString()), true);
+			return false;
+		}
+		return true;
+	};
+	if (!renderVariant(true) || !renderVariant(false))
 		return false;
-	}
-	const QByteArray html = BuildElementHtml(element).toUtf8();
-	if (file.write(html) != html.size() || !file.commit()) {
-		SetStatus(QStringLiteral("HUD SAVE FAILED // %1").arg(file.errorString()), true);
-		return false;
-	}
 	++renderRevision;
 	return true;
 }
 
 QString TempestHUDComposer::BuildElementHtml(const Element &element) const
 {
+	const TempestVisualProfiles::Profile profile = VisualProfile(element.theme);
 	QJsonObject state;
+	state.insert(QStringLiteral("assetName"), element.name);
 	state.insert(QStringLiteral("type"), element.type);
 	state.insert(QStringLiteral("primary"), element.primary);
 	state.insert(QStringLiteral("secondary"), element.secondary);
@@ -947,6 +1122,16 @@ QString TempestHUDComposer::BuildElementHtml(const Element &element) const
 							   ? NormalizeRadioBrowserUrl(element.browserUrl)
 							   : element.browserUrl);
 	state.insert(QStringLiteral("accent"), element.accent);
+	state.insert(QStringLiteral("theme"), element.theme);
+	state.insert(QStringLiteral("motif"), profile.motif);
+	state.insert(QStringLiteral("profileAccent"), profile.accent);
+	state.insert(QStringLiteral("profileSecondary"), profile.secondary);
+	state.insert(QStringLiteral("profileHighlight"), profile.highlight);
+	state.insert(QStringLiteral("glowGain"), profile.glowGain);
+	state.insert(QStringLiteral("motionGain"), profile.motionGain);
+	state.insert(QStringLiteral("textColor"), element.textColor);
+	state.insert(QStringLiteral("fontFamily"), element.fontFamily);
+	state.insert(QStringLiteral("audioReactive"), element.audioReactive);
 	state.insert(QStringLiteral("reaction"), element.reaction);
 	state.insert(QStringLiteral("signal"), element.signal);
 	state.insert(QStringLiteral("strength"), element.strength);
@@ -999,11 +1184,78 @@ radioToggle.addEventListener('click',()=>{if(radioAudio.paused)radioAudio.play()
 async function telemetry(){let raw=0,eventActive=false,eventEffect='';try{const r=await fetch('./telemetry.json?t='+Date.now(),{cache:'no-store'});if(r.ok){const d=await r.json(),channel=s.signal||'master',routed=channel==='desktop'?d.desktop:channel==='media'?d.media:channel==='microphone'?d.microphone:channel==='beat'?d.beat:(d.master??d.level),eventCircuit=String(d.externalEventCircuit||'all');eventActive=!!d.externalEventActive&&(eventCircuit==='all'||eventCircuit===elementCircuit);eventEffect=eventActive?String(d.externalEventEffect||'surge'):'';raw=Math.max(Number(routed)||0,Number(d.pulse)||0,eventActive?Number(d.externalEventStrength)||0:0);const eventAccent=eventActive&&/^#[0-9A-Fa-f]{6}$/.test(String(d.externalEventAccent||''))?String(d.externalEventAccent):'';root.style.setProperty('--accent',eventAccent||baseAccent)}}catch(_){}for(const cls of eventClasses)body.classList.remove(cls);body.classList.add(eventActive&&eventEffect?eventEffect:baseReaction);const threshold=Math.min(.95,Math.max(0,Number(s.threshold)||0)),target=Math.min(1.5,Math.max(0,(raw-threshold)/Math.max(.001,1-threshold))),baseAttack=Math.min(1,Math.max(.05,Number(s.attack)||.55)),baseDecay=Math.min(.98,Math.max(.5,Number(s.decay)||.82)),attack=1-Math.pow(1-baseAttack,100/60),decay=Math.pow(baseDecay,100/60);if(target>level)level+=(target-level)*attack;else level*=decay;phase+=.2;let react=level*Math.max(0,Number(s.strength)||0),idle=Math.min(.5,Math.max(0,Number(s.idle)||0)),activeReaction=eventActive?eventEffect:baseReaction;if(activeReaction==='pulse')react=Math.max(react,idle+idle*.45*Math.sin(phase));if(activeReaction==='glow')react*=.68;if(activeReaction==='surge')react*=1.28;react=Math.min(1.8,Math.max(0,react));root.style.setProperty('--react',react.toFixed(3));root.style.setProperty('--glow',(8+react*42)+'px');const glitch=activeReaction==='glitch'&&react>.62?(Math.random()-.5)*react*9:0;root.style.setProperty('--shift',glitch.toFixed(2)+'px')}telemetry();setInterval(telemetry,100);
 </script></body></html>)TEMPEST");
 	html.replace(QStringLiteral("{{STATE_JSON}}"), json);
+	html.replace(QStringLiteral("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"),
+		     QStringLiteral("<meta name=\"tempest-reactivity\" content=\"%1\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+			     .arg(element.audioReactive ? QStringLiteral("audio") : QStringLiteral("static")));
+	QString cssFont = element.fontFamily.isEmpty() ? QStringLiteral("Segoe UI") : element.fontFamily;
+	cssFont.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+	cssFont.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+	html.replace(QStringLiteral(":root{"),
+		     QStringLiteral(":root{--tempest-font:\"%1\";--text-color:%2;")
+			     .arg(cssFont, element.textColor));
+	html.replace(QStringLiteral("font-family:\"Segoe UI\",Arial,sans-serif"),
+		     QStringLiteral("font-family:var(--tempest-font),Arial,sans-serif"));
+	html.replace(QStringLiteral("font:800 15px/1 \"Segoe UI\",Arial,sans-serif"),
+		     QStringLiteral("font:800 15px/1 var(--tempest-font),Arial,sans-serif"));
+	html.replace(QStringLiteral("color:var(--ice)"), QStringLiteral("color:var(--text-color)"));
+	html.replace(QStringLiteral("color:var(--accent)"), QStringLiteral("color:var(--text-color)"));
+	if (profile.id != QStringLiteral("tempest")) {
+		QString profileCss = QString::fromUtf8(R"TEMPESTCSS(
+/* Dynamic seasonal visual-profile HUD family. */
+:root{--accent:#ff7a18;--ice:#fff1d0;--text-color:#fff1d0;--muted:#b99ac7;--panel:rgba(10,3,15,.94)}
+body{background:radial-gradient(circle at 50% 46%,rgba(123,44,255,.1),transparent 58%)}
+.scan{background:repeating-linear-gradient(0deg,rgba(255,122,24,.045) 0,rgba(255,122,24,.045) 1px,transparent 1px,transparent 5px),radial-gradient(circle at 50% 50%,rgba(183,255,74,.035),transparent 52%)}
+.frame,.plate,.chat-shell,.radio-shell{border-color:color-mix(in srgb,var(--accent) 68%,transparent);background:linear-gradient(145deg,rgba(10,3,15,.97),rgba(38,7,53,.87));box-shadow:inset 0 0 var(--glow) rgba(123,44,255,.28),0 0 var(--glow) color-mix(in srgb,var(--accent) 24%,transparent)}
+.frame:before,.frame:after{height:3px;background:linear-gradient(90deg,transparent,#7b2cff,var(--accent),#b7ff4a,transparent)}
+.corner{border-color:var(--accent);filter:drop-shadow(0 0 var(--glow) var(--accent))}.corner:after{content:"";position:absolute;width:66px;height:66px;border-radius:50%;background:repeating-conic-gradient(from 0deg,rgba(183,255,74,.32) 0 1deg,transparent 1deg 15deg)}
+.c1:after{left:-4px;top:-4px}.c2:after{right:-4px;top:-4px}.c3:after{left:-4px;bottom:-4px}.c4:after{right:-4px;bottom:-4px}
+.core,.radio-mark{border-color:var(--accent);border-radius:50% 50% 45% 55%;box-shadow:0 0 var(--glow) var(--accent),inset 0 0 12px rgba(183,255,74,.24)}.core:after{background:linear-gradient(135deg,var(--accent),#b7ff4a)}
+.kicker,.frame-meta,.chat-head b,.chat-foot,.radio-kicker,.radio-state,.radio-artist{color:#b7ff4a!important;text-shadow:0 0 var(--glow) rgba(183,255,74,.62)}
+.primary,.radio-track{color:var(--text-color)!important;text-shadow:2px 2px 0 rgba(123,44,255,.7),0 0 var(--glow) var(--accent)}
+.chat-head{border-bottom:2px solid var(--accent);background:linear-gradient(105deg,rgba(10,3,15,.96),rgba(123,44,255,.12))}.chat-body{gap:9px}.msg{padding:10px 12px;border:1px solid rgba(255,122,24,.22);border-left:2px solid var(--accent);background:linear-gradient(100deg,rgba(255,122,24,.075),rgba(123,44,255,.045));color:#fff1d0}.msg:nth-child(even){border-left-color:#b7ff4a}.msg b{color:#b7ff4a}
+.meter i,.radio-progress i{background:linear-gradient(to top,#7b2cff,var(--accent),#b7ff4a)}
+)TEMPESTCSS");
+		profileCss.replace(QStringLiteral("#ff7a18"), profile.accent, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#fff1d0"), profile.highlight, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b99ac7"), profile.muted, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#7b2cff"), profile.secondary, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("#b7ff4a"), profile.highlight, Qt::CaseInsensitive);
+		profileCss.replace(QStringLiteral("rgba(10,3,15,.94)"), profile.panel);
+		if (profile.motif == QStringLiteral("frost"))
+			profileCss += QStringLiteral(".frame,.plate,.chat-shell,.radio-shell{clip-path:polygon(2% 0,98% 0,100% 4%,100% 96%,98% 100%,2% 100%,0 96%,0 4%)}.core,.radio-mark{border-radius:0;transform:rotate(45deg) scale(calc(.82 + var(--react)*.18))}");
+		else if (profile.motif == QStringLiteral("bloom"))
+			profileCss += QStringLiteral(".frame,.plate,.chat-shell,.radio-shell{border-radius:24px 6px 24px 6px;clip-path:none}.core,.radio-mark{border-radius:52% 48% 58% 42%}");
+		else if (profile.motif == QStringLiteral("solar"))
+			profileCss += QStringLiteral(".frame,.plate,.chat-shell,.radio-shell{clip-path:polygon(0 0,94% 0,100% 18%,100% 100%,6% 100%,0 82%)}.core,.radio-mark{border-radius:50%;box-shadow:0 0 calc(var(--glow)*1.35) var(--accent)}");
+		else if (profile.motif != QStringLiteral("haunted"))
+			profileCss += QStringLiteral(".core,.radio-mark{border-radius:0}.corner:after{display:none}");
+		html.replace(QStringLiteral("</style>"), profileCss + QStringLiteral("</style>"));
+		html.replace(QStringLiteral("<meta name=\"tempest-reactivity\""),
+			     QStringLiteral("<meta name=\"tempest-theme\" content=\"%1\"><meta name=\"tempest-reactivity\"")
+				     .arg(profile.id));
+		html.replace(QStringLiteral("TEMPEST BROADCAST // OVERLAY ELEMENT"),
+			     profile.header);
+		html.replace(QStringLiteral("CHAT OVERLAY READY"), profile.footerCenter);
+		html.replace(QStringLiteral("CHAT STANDBY"), profile.chatFooter);
+		html.replace(QStringLiteral("baseAccent=s.accent||'#45d9ff'"),
+			     QStringLiteral("baseAccent=s.profileAccent||(s.accent||'#45d9ff')"));
+		html.replace(QStringLiteral("root.style.setProperty('--glow',(8+react*42)+'px')"),
+			     QStringLiteral("root.style.setProperty('--glow',(8+react*42*(Number(s.glowGain)||1))+'px')"));
+		html.replace(QStringLiteral("react=level*Math.max(0,Number(s.strength)||0)"),
+			     QStringLiteral("react=level*Math.max(0,Number(s.strength)||0)*(Number(s.motionGain)||1)"));
+	}
 	html.replace(
 		QStringLiteral(
 			"async function telemetry(){let raw=0,eventActive=false,eventEffect='';try{const r=await fetch('./telemetry.json?t='+Date.now(),{cache:'no-store'});if(r.ok){const d=await r.json(),"),
 		QStringLiteral(
 			"let tempestTelemetry={};window.addEventListener('tempestTelemetry',event=>{tempestTelemetry=event.detail||{}});function telemetry(){let raw=0,eventActive=false,eventEffect='';try{if(true){const d=tempestTelemetry,"));
+	if (!element.audioReactive) {
+		html.replace(
+			QStringLiteral(
+				"function telemetry(){let raw=0,eventActive=false,eventEffect='';try{if(true){const d=tempestTelemetry,"),
+			QStringLiteral(
+				"function telemetry(){root.style.setProperty('--react','0');root.style.setProperty('--glow','10px');root.style.setProperty('--shift','0px');return;let raw=0,eventActive=false,eventEffect='';try{if(true){const d=tempestTelemetry,"));
+	}
 	return html;
 }
 
@@ -1016,11 +1268,12 @@ bool TempestHUDComposer::ApplySourceSettings(obs_source_t *source, const Element
 	if (element.type == QStringLiteral("frame") && obs_get_video_info(&ovi))
 		size = QSize((int)ovi.base_width, (int)ovi.base_height);
 	OBSDataAutoRelease settings = obs_data_create();
-	const QByteArray path = QDir::toNativeSeparators(ElementPath(element)).toUtf8();
+	const QByteArray path = QDir::toNativeSeparators(ElementPath(element, element.audioReactive)).toUtf8();
 	const bool remoteBrowser = element.type == QStringLiteral("chat") && !element.browserUrl.trimmed().isEmpty();
 	QString browserCss = QStringLiteral("body{background:rgba(0,0,0,0);margin:0;overflow:hidden;}");
 	if (remoteBrowser)
-		browserCss = RemoteChatCss(element.browserUrl, element.primary, element.secondary, element.accent);
+		browserCss = RemoteChatCss(element.browserUrl, element.primary, element.secondary, element.accent,
+					   element.fontFamily, element.textColor, VisualProfile(element.theme));
 	const QByteArray css = browserCss.append(QStringLiteral("/* hud-revision:%1 */").arg(renderRevision)).toUtf8();
 	obs_data_set_bool(settings, "is_local_file", !remoteBrowser);
 	if (remoteBrowser) {

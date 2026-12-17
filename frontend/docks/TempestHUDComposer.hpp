@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OBSDock.hpp"
+#include "TempestVisualProfile.hpp"
 
 #include <obs.h>
 
@@ -11,6 +12,8 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QFontComboBox;
+class QFileSystemWatcher;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -34,6 +37,7 @@ private slots:
 	void RefreshSelectedSource();
 	void UpdateReactionPreview();
 	void TestReaction();
+	void ChooseTextColor();
 
 private:
 	struct Element {
@@ -44,7 +48,10 @@ private:
 		QString primary;
 		QString secondary;
 		QString browserUrl;
+		QString theme = QStringLiteral("tempest");
 		QString accent = QStringLiteral("#45d9ff");
+		QString textColor = QStringLiteral("#D8FBFF");
+		QString fontFamily = QStringLiteral("Segoe UI");
 		QString reaction = QStringLiteral("signal");
 		QString signal = QStringLiteral("master");
 		double strength = 1.0;
@@ -56,9 +63,13 @@ private:
 		bool live = true;
 		bool brb = true;
 		bool ending = true;
+		bool audioReactive = true;
 	};
 
 	void BuildInterface();
+	void RefreshVisualProfiles(const QString &selectedId = QString());
+	void WatchVisualProfiles();
+	TempestVisualProfiles::Profile VisualProfile(const QString &id) const;
 	void LoadElements();
 	void SaveElements();
 	void SeedStarterElements();
@@ -69,7 +80,7 @@ private:
 	bool EnsureOutputDirectory();
 	bool RenderElement(const Element &element);
 	QString BuildElementHtml(const Element &element) const;
-	QString ElementPath(const Element &element) const;
+	QString ElementPath(const Element &element, bool audioReactive) const;
 	bool ApplySourceSettings(obs_source_t *source, const Element &element);
 	bool EnsureElementInScene(Element &element, obs_scene_t *scene, bool applyDefaultTransform);
 	void ApplyDefaultTransform(obs_sceneitem_t *item, const Element &element) const;
@@ -85,10 +96,15 @@ private:
 	QPointer<QListWidget> elementList;
 	QPointer<QLineEdit> nameField;
 	QPointer<QComboBox> typeSelector;
+	QPointer<QComboBox> themeSelector;
 	QPointer<QLineEdit> primaryField;
 	QPointer<QLineEdit> secondaryField;
 	QPointer<QLineEdit> browserUrlField;
 	QPointer<QLineEdit> accentField;
+	QPointer<QLineEdit> textColorField;
+	QPointer<QFontComboBox> fontSelector;
+	QPointer<QPushButton> textColorButton;
+	QPointer<QCheckBox> audioReactiveToggle;
 	QPointer<QComboBox> reactionSelector;
 	QPointer<QComboBox> signalSelector;
 	QPointer<QDoubleSpinBox> strengthField;
@@ -104,7 +120,9 @@ private:
 	QPointer<QPushButton> saveButton;
 	QPointer<QPushButton> addButton;
 	QPointer<QLabel> statusLabel;
+	QPointer<QFileSystemWatcher> visualProfileWatcher;
 	QVector<Element> elements;
+	QVector<TempestVisualProfiles::Profile> visualProfiles;
 	QString outputDirectory;
 	quint64 renderRevision = 0;
 };
